@@ -6336,6 +6336,14 @@ fn execute_flyout_action(action: FlyoutAction) {
             invalidate_flyout(hwnd);
         }
         FlyoutAction::ToggleTheme => {
+            let auto_cfg = win_lite_core::theme::load_auto_theme_config();
+            if auto_cfg.mode != win_lite_core::theme::AutoThemeMode::System {
+                let reset = win_lite_core::theme::AutoThemeConfig {
+                    mode: win_lite_core::theme::AutoThemeMode::System,
+                    ..auto_cfg
+                };
+                win_lite_core::theme::save_auto_theme_config(&reset);
+            }
             let cur_preset = load_shared_theme_preset().unwrap_or_default();
             let new_mode = toggle_windows_theme_mode();
             if !matches!(

@@ -388,12 +388,16 @@ pub fn read_hkcu_string(subkey: &str, name: &str) -> Option<String> {
     }
 }
 
-pub fn read_system_theme_and_accent() -> (ThemeMode, RgbColor) {
+fn read_raw_windows_theme_mode() -> ThemeMode {
     let val = read_hkcu_dword(
         "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
         "AppsUseLightTheme",
     );
-    let mode = parse_apps_use_light_theme_dword(val);
+    parse_apps_use_light_theme_dword(val)
+}
+
+pub fn read_system_theme_and_accent() -> (ThemeMode, RgbColor) {
+    let mode = win_lite_core::theme::win::read_effective_system_mode();
 
     let mut color: u32 = 0;
     let mut opaque = BOOL(0);
@@ -408,7 +412,7 @@ pub fn read_system_theme_and_accent() -> (ThemeMode, RgbColor) {
 }
 
 pub fn toggle_windows_theme_mode() -> ThemeMode {
-    let (cur, _) = read_system_theme_and_accent();
+    let cur = read_raw_windows_theme_mode();
     let next_val = match cur {
         ThemeMode::Dark => 1u32,
         ThemeMode::Light => 0u32,

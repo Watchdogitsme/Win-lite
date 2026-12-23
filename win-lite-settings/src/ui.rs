@@ -13,8 +13,9 @@ use std::mem::zeroed;
 use std::sync::atomic::{AtomicU32, Ordering};
 use win_lite_core::d2d::{Align, ColorF, D2dRenderer, FontKind, RectF};
 use win_lite_core::theme::{
-    is_theme_setting_change, parse_colorization_argb, reload_custom_theme, save_custom_theme,
-    save_shared_theme_preset, win as theme_win, BackdropKind, CustomThemeConfig, RgbColor,
+    format_hhmm, is_theme_setting_change, load_auto_theme_config, parse_colorization_argb,
+    reload_custom_theme, save_auto_theme_config, save_custom_theme, save_shared_theme_preset,
+    win as theme_win, AutoThemeConfig, AutoThemeMode, BackdropKind, CustomThemeConfig, RgbColor,
     ThemeMode, ThemePreset, WINLITE_THEME_BROADCAST_MSG,
 };
 use win_lite_core::win_util::{
@@ -36,18 +37,20 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW, LoadCursorW,
-    LoadIconW, LoadImageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW,
-    ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, HICON, ICON_BIG,
-    ICON_SMALL, IDC_ARROW, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, MINMAXINFO, MSG,
-    SIZE_MINIMIZED, SW_SHOW, WM_DESTROY, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW, KillTimer,
+    LoadCursorW, LoadIconW, LoadImageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SendMessageW, SetTimer, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
+    HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR,
+    MINMAXINFO, MSG, SIZE_MINIMIZED, SW_SHOW, WM_DESTROY, WM_DPICHANGED,
+    WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW,
 };
 
 pub const WINDOW_CLASS_NAME: &str = "WinLiteSettingsClass";
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_THEMECHANGED: u32 = 0x031A;
+const TIMER_AUTO_THEME: usize = 1;
 
 const DEFAULT_W: i32 = 940;
 const DEFAULT_H: i32 = 660;
@@ -67,6 +70,9 @@ thread_local! {
 enum Action {
     SelectTab(SettingsTab),
     SelectTheme(ThemePreset),
+    SetAutoThemeMode(AutoThemeMode),
+    StepAutoDarkStart(i32),
+    StepAutoLightStart(i32),
 
     // Custom Theme Creator
     SetCustomBase(u32, bool),
@@ -168,7 +174,7 @@ struct AppState {
 }
 
 fn read_palette(preset: ThemePreset, explicit_argb: Option<u32>) -> (ThemeMode, SettingsPalette) {
-    let sys_mode = theme_win::read_system_theme_mode();
+    let sys_mode = theme_win::read_effective_system_mode();
     let accent = match explicit_argb {
         Some(argb) => parse_colorization_argb(argb),
         None => theme_win::read_dwm_accent_color(),
@@ -285,6 +291,7 @@ pub fn run(initial_tab: SettingsTab) -> Result<(), String> {
 
         let tm_w = to_wide(WINLITE_THEME_BROADCAST_MSG);
         WINLITE_THEME_MSG.store(RegisterWindowMessageW(PCWSTR(tm_w.as_ptr())), Ordering::Relaxed);
+        let _ = SetTimer(hwnd, TIMER_AUTO_THEME, 5_000, None);
 
         let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(big_icon.0 as isize));
         let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(small_icon.0 as isize));
@@ -327,11 +334,20 @@ fn hit_test(hitboxes: &[HitRect], x: i32, y: i32) -> Option<usize> {
 }
 
 unsafe fn execute_action(hwnd: HWND, action: Action) {
+    let mut auto_cfg = if matches!(
+        action,
+        Action::SetAutoThemeMode(_) | Action::StepAutoDarkStart(_) | Action::StepAutoLightStart(_)
+    ) {
+        Some(load_auto_theme_config())
+    } else {
+        None
+    };
     let mut save_qs = false;
     let mut save_tb = false;
     let mut save_ex = false;
     let mut save_custom_cfg: Option<CustomThemeConfig> = None;
     let mut theme_change: Option<ThemePreset> = None;
+    let mut auto_theme_change: Option<AutoThemeConfig> = None;
 
     {
         let mut guard = STATE.lock();
@@ -353,6 +369,36 @@ unsafe fn execute_action(hwnd: HWND, action: Action) {
                 save_ex = true;
                 theme_change = Some(preset);
                 s.status_note = format!("Applied theme: {}", preset.meta().name);
+            }
+            Action::SetAutoThemeMode(mode) => {
+                let mut cfg = auto_cfg.take().unwrap_or_default();
+                cfg.mode = mode;
+                let label = match mode {
+                    AutoThemeMode::System => "Follow Windows",
+                    AutoThemeMode::Schedule => "Time schedule",
+                    AutoThemeMode::NightLight => "Night light",
+                };
+                s.status_note = if mode == AutoThemeMode::Schedule
+                    && cfg.dark_start_min % 1440 == cfg.light_start_min % 1440
+                {
+                    "Automatic theme: Time schedule (dark/light times equal: always Light)"
+                        .to_string()
+                } else {
+                    format!("Automatic theme: {label}")
+                };
+                auto_theme_change = Some(cfg);
+            }
+            Action::StepAutoDarkStart(delta) => {
+                let mut cfg = auto_cfg.take().unwrap_or_default();
+                cfg.dark_start_min = ((cfg.dark_start_min as i32 + delta).rem_euclid(1440)) as u16;
+                auto_theme_change = Some(cfg);
+                s.status_note = format!("Dark starts: {}", format_hhmm(cfg.dark_start_min));
+            }
+            Action::StepAutoLightStart(delta) => {
+                let mut cfg = auto_cfg.take().unwrap_or_default();
+                cfg.light_start_min = ((cfg.light_start_min as i32 + delta).rem_euclid(1440)) as u16;
+                auto_theme_change = Some(cfg);
+                s.status_note = format!("Light starts: {}", format_hhmm(cfg.light_start_min));
             }
             Action::SetCustomBase(hex, is_light) => {
                 s.settings.custom_theme.base_hex = hex;
@@ -867,6 +913,12 @@ unsafe fn execute_action(hwnd: HWND, action: Action) {
         theme_win::broadcast_theme_changed();
         return;
     }
+    if let Some(cfg) = auto_theme_change {
+        save_auto_theme_config(&cfg);
+        sync_window_theme(hwnd, None);
+        theme_win::broadcast_theme_changed();
+        return;
+    }
     if save_qs || save_tb || save_ex {
         let snapshot = STATE.lock().as_ref().map(|s| s.settings.clone());
         if let Some(cfg) = snapshot {
@@ -949,6 +1001,23 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_THEMECHANGED => {
             sync_window_theme(hwnd, None);
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_AUTO_THEME {
+                let (preset, current_mode) = {
+                    let guard = STATE.lock();
+                    guard
+                        .as_ref()
+                        .map(|s| (s.settings.theme, s.theme_mode))
+                        .unwrap_or((ThemePreset::default(), ThemeMode::Dark))
+                };
+                let eff = preset.effective_mode(theme_win::read_effective_system_mode());
+                if eff != current_mode {
+                    sync_window_theme(hwnd, None);
+                    theme_win::broadcast_theme_changed();
+                }
+            }
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -1069,6 +1138,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = KillTimer(hwnd, TIMER_AUTO_THEME);
             D2D.with(|c| {
                 if let Some(r) = c.borrow_mut().as_mut() {
                     r.release_target();
@@ -1545,6 +1615,108 @@ unsafe fn paint(hwnd: HWND) {
                 }
                 let rows = (ThemePreset::ALL.len() + 1) / 2;
                 y += rows as f32 * (card_h + gap);
+
+                // Automatic Light/Dark
+                let auto_cfg = load_auto_theme_config();
+                y += pxf(8.0, scale);
+                if y + pxf(60.0, scale) >= clip_top && y <= clip_bot {
+                    r.draw_line(cx, y, cx + cw, y, pal.hairline, 1.0);
+                    r.draw_text(
+                        "Automatic Light/Dark",
+                        RectF::new(cx, y + pxf(12.0, scale), cw, pxf(22.0, scale)),
+                        pxf(16.0, scale),
+                        FontKind::Bold,
+                        Align::Left,
+                        pal.text,
+                        false,
+                    );
+                    r.draw_text(
+                        "Applies to adaptive presets only (Liquid Glass, Mica, Frosted Glass). Fixed presets keep their mode.",
+                        RectF::new(cx, y + pxf(35.0, scale), cw, pxf(16.0, scale)),
+                        pxf(11.0, scale),
+                        FontKind::Regular,
+                        Align::Left,
+                        pal.muted,
+                        true,
+                    );
+                }
+                y += pxf(60.0, scale);
+                let auto_gap = pxf(8.0, scale);
+                let auto_btn_w = (cw - auto_gap * 2.0) / 3.0;
+                let auto_btn_h = pxf(36.0, scale);
+                for (i, (label, mode)) in [
+                    ("Follow Windows", AutoThemeMode::System),
+                    ("Time Schedule", AutoThemeMode::Schedule),
+                    ("Night Light", AutoThemeMode::NightLight),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let bx = cx + i as f32 * (auto_btn_w + auto_gap);
+                    draw_action_button(
+                        r,
+                        &mut hitboxes,
+                        snap.prev_hover,
+                        &pal,
+                        scale,
+                        RectF::new(bx, y, auto_btn_w, auto_btn_h),
+                        label,
+                        auto_cfg.mode == mode,
+                        clip_top,
+                        clip_bot,
+                        Action::SetAutoThemeMode(mode),
+                    );
+                }
+                y += auto_btn_h + pxf(8.0, scale);
+                if auto_cfg.mode == AutoThemeMode::Schedule {
+                    y = draw_stepper_row(
+                        r,
+                        &mut hitboxes,
+                        snap.prev_hover,
+                        &pal,
+                        scale,
+                        cx,
+                        y,
+                        cw,
+                        "Dark starts",
+                        "When automatic dark mode begins",
+                        &format_hhmm(auto_cfg.dark_start_min),
+                        clip_top,
+                        clip_bot,
+                        Action::StepAutoDarkStart(-30),
+                        Action::StepAutoDarkStart(30),
+                    );
+                    y = draw_stepper_row(
+                        r,
+                        &mut hitboxes,
+                        snap.prev_hover,
+                        &pal,
+                        scale,
+                        cx,
+                        y,
+                        cw,
+                        "Light starts",
+                        "When automatic light mode begins",
+                        &format_hhmm(auto_cfg.light_start_min),
+                        clip_top,
+                        clip_bot,
+                        Action::StepAutoLightStart(-30),
+                        Action::StepAutoLightStart(30),
+                    );
+                } else if auto_cfg.mode == AutoThemeMode::NightLight {
+                    if y + pxf(20.0, scale) >= clip_top && y <= clip_bot {
+                        r.draw_text(
+                            "Uses Windows Night Light (Settings > System > Display > Night light).",
+                            RectF::new(cx, y, cw, pxf(16.0, scale)),
+                            pxf(11.0, scale),
+                            FontKind::Regular,
+                            Align::Left,
+                            pal.muted,
+                            true,
+                        );
+                    }
+                    y += pxf(20.0, scale);
+                }
 
                 // Built-in Theme Creator studio
                 let custom = snap.settings.custom_theme;
