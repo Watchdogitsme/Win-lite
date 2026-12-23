@@ -77,6 +77,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use win_lite_core::popup_menu::{show_popup_menu, MenuAlign, MenuItem};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
+    KillTimer, SetTimer,
     GetMessageW, GetWindowPlacement, GetWindowRect, IsIconic, IsZoomed, LoadCursorW, PostMessageW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW, SetCursor,
     SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS, CS_HREDRAW,
@@ -84,6 +85,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL,
     WINDOWPLACEMENT, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED,
+    WM_TIMER,
     WM_DRAWITEM, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_INITMENUPOPUP,
     WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM,
     WM_MENUCHAR, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON,
@@ -99,6 +101,7 @@ const WM_XBUTTONDOWN: u32 = 0x020B;
 const WM_XBUTTONUP: u32 = 0x020C;
 const WM_APPCOMMAND: u32 = 0x0319;
 const WM_GESTURE: u32 = 0x0119;
+const TIMER_AUTO_THEME: usize = 1;
 
 const MK_CONTROL: usize = 0x0008;
 const XBUTTON1: u16 = 0x0001;
@@ -430,7 +433,7 @@ unsafe fn read_lparam_wide(lparam: LPARAM) -> Option<String> {
 }
 
 unsafe fn apply_theme_preset(hwnd: HWND, preset: ThemePreset, explicit_argb: Option<u32>) {
-    let sys_mode = theme::win::read_system_theme_mode();
+    let sys_mode = theme::win::read_effective_system_mode();
     let accent = match explicit_argb {
         Some(argb) => parse_colorization_argb(argb),
         None => theme::win::read_dwm_accent_color(),
@@ -509,7 +512,7 @@ pub fn run_explorer(initial_dir: Option<String>, select_file: Option<String>) ->
     let initial_preset = load_shared_theme_preset()
         .or_else(|| saved_raw_ws.as_ref().map(|ws| ws.theme))
         .unwrap_or_default();
-    let sys_mode = theme::win::read_system_theme_mode();
+    let sys_mode = theme::win::read_effective_system_mode();
     let sys_accent = theme::win::read_dwm_accent_color();
     let initial_theme_mode = initial_preset.effective_mode(sys_mode);
     let initial_palette = ExplorerPalette::from_preset(initial_preset, sys_mode, sys_accent);
@@ -601,6 +604,7 @@ pub fn run_explorer(initial_dir: Option<String>, select_file: Option<String>) ->
         )
         .map_err(|e| format!("CreateWindowExW failed: {e}"))?;
 
+        let _ = SetTimer(hwnd, TIMER_AUTO_THEME, 5_000, None);
         let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(big_icon.0 as isize));
         let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(small_icon.0 as isize));
 
@@ -4515,6 +4519,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = KillTimer(hwnd, TIMER_AUTO_THEME);
             save_window_state_now(hwnd);
             unregister_drop_target(hwnd);
             WATCHER.with(|cell| {
@@ -4531,6 +4536,23 @@ unsafe extern "system" fn wnd_proc(
                 ic.clear();
             }
             PostQuitMessage(0);
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_AUTO_THEME {
+                let (preset, current_mode) = {
+                    let guard = STATE.lock();
+                    guard
+                        .as_ref()
+                        .map(|s| (s.theme_preset, s.theme_mode))
+                        .unwrap_or((ThemePreset::default(), ThemeMode::Dark))
+                };
+                let eff = preset.effective_mode(theme::win::read_effective_system_mode());
+                if eff != current_mode {
+                    apply_theme_preset(hwnd, preset, None);
+                    theme::win::broadcast_theme_changed();
+                }
+            }
             LRESULT(0)
         }
         _ => {
@@ -4566,7 +4588,7 @@ unsafe fn show_explorer_menu(hwnd: HWND, pt: POINT, align: MenuAlign, items: &[M
         let guard = STATE.lock();
         guard.as_ref().map(|s| s.theme_preset).unwrap_or_default()
     };
-    let sys_mode = theme::win::read_system_theme_mode();
+    let sys_mode = theme::win::read_effective_system_mode();
     let accent = theme::win::read_dwm_accent_color();
     let _ = SetForegroundWindow(hwnd);
     if let Some(id) = show_popup_menu(hwnd, pt, align, preset, sys_mode, accent, items) {

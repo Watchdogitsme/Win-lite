@@ -744,12 +744,12 @@ pub mod win {
     use super::{ExplorerPalette, ThemeMode};
     pub use win_lite_core::theme::win::{
         apply_native_menu_theme, broadcast_config_changed, broadcast_theme_changed,
-        init_native_menu_theme, read_dwm_accent_color, read_system_theme_mode,
+        init_native_menu_theme, read_dwm_accent_color, read_effective_system_mode,
     };
 
     /// Reads the current system theme mode and accent color and constructs `ExplorerPalette`.
     pub fn read_system_palette() -> (ThemeMode, ExplorerPalette) {
-        let mode = read_system_theme_mode();
+        let mode = read_effective_system_mode();
         let accent = read_dwm_accent_color();
         (mode, ExplorerPalette::from_system(mode, accent))
     }

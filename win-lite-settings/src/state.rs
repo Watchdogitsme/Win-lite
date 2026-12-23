@@ -19,6 +19,7 @@ pub const RELEASES_PAGE_URL: &str = "https://github.com/Watchdogitsme/Win-lite/r
 pub const BACKUP_ALLOWLIST: &[&str] = &[
     "win-lite/theme.json",
     "win-lite/custom_theme.json",
+    "win-lite/auto_theme.json",
     "quicksearch/config.toml",
     "quicksearch/pinned.json",
     "quicksearch/app_folders.json",
@@ -334,6 +335,11 @@ impl SuiteBackup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_allowlist_includes_auto_theme() {
+        assert!(BACKUP_ALLOWLIST.contains(&"win-lite/auto_theme.json"));
+    }
 
     #[test]
     fn settings_tab_parse_and_labels_work() {

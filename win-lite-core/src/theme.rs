@@ -80,6 +80,148 @@ pub fn save_shared_theme_preset(preset: ThemePreset) {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoThemeMode {
+    System,
+    Schedule,
+    NightLight,
+}
+
+impl AutoThemeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AutoThemeMode::System => "system",
+            AutoThemeMode::Schedule => "schedule",
+            AutoThemeMode::NightLight => "night_light",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "system" => AutoThemeMode::System,
+            "schedule" => AutoThemeMode::Schedule,
+            "night_light" => AutoThemeMode::NightLight,
+            _ => AutoThemeMode::System,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoThemeConfig {
+    pub mode: AutoThemeMode,
+    pub dark_start_min: u16,
+    pub light_start_min: u16,
+}
+
+impl Default for AutoThemeConfig {
+    fn default() -> Self {
+        Self {
+            mode: AutoThemeMode::System,
+            dark_start_min: 20 * 60,
+            light_start_min: 7 * 60,
+        }
+    }
+}
+
+pub fn parse_hhmm(s: &str) -> Option<u16> {
+    let (h_raw, m_raw) = s.trim().split_once(':')?;
+    if h_raw.is_empty() || h_raw.len() > 2 || m_raw.len() != 2 {
+        return None;
+    }
+    if !h_raw.bytes().all(|b| b.is_ascii_digit()) || !m_raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let h: u16 = h_raw.parse().ok()?;
+    let m: u16 = m_raw.parse().ok()?;
+    if h > 23 || m > 59 {
+        return None;
+    }
+    Some(h * 60 + m)
+}
+
+pub fn format_hhmm(minutes: u16) -> String {
+    let m = minutes % 1440;
+    format!("{:02}:{:02}", m / 60, m % 60)
+}
+
+pub fn auto_theme_file_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .map(|base| base.join("WinLite").join("auto_theme.json"))
+}
+
+pub fn load_auto_theme_from_path(path: &std::path::Path) -> AutoThemeConfig {
+    let mut cfg = AutoThemeConfig::default();
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return cfg;
+    };
+    let trimmed = raw.trim();
+    let Some(body) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return cfg;
+    };
+    for pair in body.split(',') {
+        let Some((k_raw, v_raw)) = pair.split_once(':') else {
+            continue;
+        };
+        let Some(key) = k_raw.trim().strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+            continue;
+        };
+        let val = v_raw.trim().trim_matches('"');
+        match key {
+            "mode" => cfg.mode = AutoThemeMode::parse(val),
+            "dark_start" => {
+                if let Some(m) = parse_hhmm(val) {
+                    cfg.dark_start_min = m;
+                }
+            }
+            "light_start" => {
+                if let Some(m) = parse_hhmm(val) {
+                    cfg.light_start_min = m;
+                }
+            }
+            _ => {}
+        }
+    }
+    cfg
+}
+
+pub fn save_auto_theme_to_path(
+    path: &std::path::Path,
+    cfg: &AutoThemeConfig,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = format!(
+        "{{\n  \"mode\": \"{}\",\n  \"dark_start\": \"{}\",\n  \"light_start\": \"{}\"\n}}\n",
+        cfg.mode.as_str(),
+        format_hhmm(cfg.dark_start_min),
+        format_hhmm(cfg.light_start_min),
+    );
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, json.as_bytes()).is_ok() {
+        if std::fs::rename(&tmp, path).is_ok() {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    std::fs::write(path, json.as_bytes())
+}
+
+/// Reads fresh from disk on every call so external edits take effect without caching.
+pub fn load_auto_theme_config() -> AutoThemeConfig {
+    match auto_theme_file_path() {
+        Some(path) => load_auto_theme_from_path(&path),
+        None => AutoThemeConfig::default(),
+    }
+}
+
+pub fn save_auto_theme_config(cfg: &AutoThemeConfig) {
+    if let Some(path) = auto_theme_file_path() {
+        let _ = save_auto_theme_to_path(&path, cfg);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CustomThemeConfig {
     pub base_hex: u32,
     pub panel_hex: u32,
@@ -863,6 +1005,110 @@ pub fn is_theme_setting_change(section: Option<&str>) -> bool {
     }
 }
 
+/// Resolves Light/Dark from the configured dark/light start times (wrapping past midnight).
+pub fn schedule_mode_at(cfg: &AutoThemeConfig, minutes_since_midnight: u16) -> ThemeMode {
+    let m = minutes_since_midnight % 1440;
+    let dark = cfg.dark_start_min % 1440;
+    let light = cfg.light_start_min % 1440;
+    if dark == light {
+        ThemeMode::Light
+    } else if dark < light {
+        if m >= dark && m < light {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        }
+    } else if m >= dark || m < light {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    }
+}
+
+pub fn resolve_base_mode(
+    cfg: &AutoThemeConfig,
+    raw_system_mode: ThemeMode,
+    minutes_since_midnight: u16,
+    night_light_active: bool,
+) -> ThemeMode {
+    match cfg.mode {
+        AutoThemeMode::System => raw_system_mode,
+        AutoThemeMode::Schedule => schedule_mode_at(cfg, minutes_since_midnight),
+        AutoThemeMode::NightLight => {
+            if night_light_active {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            }
+        }
+    }
+}
+
+fn read_cb_varint(data: &[u8], mut i: usize) -> Option<(u64, usize)> {
+    let mut value: u64 = 0;
+    let mut shift: u32 = 0;
+    loop {
+        let byte = *data.get(i)?;
+        i += 1;
+        if shift > 63 {
+            return None;
+        }
+        if shift == 63 && (byte & 0x80 != 0 || byte > 1) {
+            return None;
+        }
+        value |= ((byte & 0x7F) as u64) << shift;
+        if byte & 0x80 == 0 {
+            return Some((value, i));
+        }
+        shift += 7;
+    }
+}
+
+/// Strict Bond `CompactBinary` walk of the Windows Night Light state value.
+pub fn parse_night_light_data(data: &[u8]) -> bool {
+    const OUTER_HEADER: [u8; 4] = [0x43, 0x42, 0x01, 0x00];
+    const INNER_HEADER: [u8; 4] = [0x43, 0x42, 0x01, 0x00];
+    const METADATA: [u8; 4] = [0x0A, 0x02, 0x01, 0x00];
+    const TIMESTAMP_TAG: [u8; 2] = [0x2A, 0x06];
+    const COUNT_TAG: [u8; 3] = [0x2A, 0x2B, 0x0E];
+
+    if data.get(0..4) != Some(&OUTER_HEADER[..]) {
+        return false;
+    }
+    if data.get(4..8) != Some(&METADATA[..]) {
+        return false;
+    }
+    if data.get(8..10) != Some(&TIMESTAMP_TAG[..]) {
+        return false;
+    }
+    let Some((_, i)) = read_cb_varint(data, 10) else {
+        return false;
+    };
+    if data.get(i..i + 3) != Some(&COUNT_TAG[..]) {
+        return false;
+    }
+    let Some((count, inner_start)) = read_cb_varint(data, i + 3) else {
+        return false;
+    };
+    let Ok(count) = usize::try_from(count) else {
+        return false;
+    };
+    let Some(inner_end) = inner_start.checked_add(count) else {
+        return false;
+    };
+    if inner_end.checked_add(3) != Some(data.len()) {
+        return false;
+    }
+    if data[inner_end..] != [0x00, 0x00, 0x00] {
+        return false;
+    }
+    let inner = &data[inner_start..inner_end];
+    if inner.len() < 6 || inner[0..4] != INNER_HEADER {
+        return false;
+    }
+    inner[4] == 0x10 && inner[5] == 0x00
+}
+
 #[cfg(windows)]
 pub mod win {
     use super::{
@@ -878,8 +1124,10 @@ pub mod win {
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
-        REG_DWORD,
+        REG_BINARY, REG_DWORD,
     };
+    use windows::Win32::Foundation::SYSTEMTIME;
+    use windows::Win32::System::SystemInformation::GetLocalTime;
     use windows::Win32::UI::WindowsAndMessaging::{
         RegisterWindowMessageW, SendNotifyMessageW, HWND_BROADCAST,
     };
@@ -971,6 +1219,81 @@ pub mod win {
         }
     }
 
+    /// Local wall-clock time as minutes since midnight.
+    pub fn local_minutes_since_midnight() -> u16 {
+        let st: SYSTEMTIME = unsafe { GetLocalTime() };
+        (st.wHour % 24) * 60 + (st.wMinute % 60)
+    }
+
+    /// Reads whether Windows Night Light is currently active from the CloudStore state blob.
+    pub fn read_night_light_active() -> bool {
+        const PRIMARY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\CloudStore\\Store\\DefaultAccount\\Current\\default$windows.data.bluelightreduction.bluelightreductionstate\\windows.data.bluelightreduction.bluelightreductionstate";
+        const FALLBACK: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\CloudStore\\Store\\Cache\\DefaultAccount\\$$windows.data.bluelightreduction.bluelightreductionstate\\Current";
+        let value_w = to_wide("Data");
+        for subkey in [PRIMARY, FALLBACK] {
+            let subkey_w = to_wide(subkey);
+            unsafe {
+                let mut hkey = zeroed();
+                if RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    PCWSTR(subkey_w.as_ptr()),
+                    0,
+                    KEY_QUERY_VALUE,
+                    &mut hkey,
+                )
+                .is_err()
+                {
+                    continue;
+                }
+                let mut rtype = REG_BINARY;
+                let mut size: u32 = 0;
+                let size_query = RegQueryValueExW(
+                    hkey,
+                    PCWSTR(value_w.as_ptr()),
+                    None,
+                    Some(&mut rtype),
+                    None,
+                    Some(&mut size),
+                );
+                if size_query.is_err() || rtype != REG_BINARY || size == 0 || size > 4096 {
+                    let _ = RegCloseKey(hkey);
+                    continue;
+                }
+                let mut buf = vec![0u8; size as usize];
+                let mut data_size = size;
+                let data_query = RegQueryValueExW(
+                    hkey,
+                    PCWSTR(value_w.as_ptr()),
+                    None,
+                    None,
+                    Some(buf.as_mut_ptr()),
+                    Some(&mut data_size),
+                );
+                let _ = RegCloseKey(hkey);
+                if data_query.is_ok() && data_size > 0 && data_size <= size {
+                    return super::parse_night_light_data(&buf[..data_size as usize]);
+                }
+            }
+        }
+        false
+    }
+
+    /// Effective base theme mode after applying the configured auto-theme mode.
+    pub fn read_effective_system_mode() -> ThemeMode {
+        let raw = read_system_theme_mode();
+        let cfg = super::load_auto_theme_config();
+        if cfg.mode == super::AutoThemeMode::System {
+            return raw;
+        }
+        let minutes = local_minutes_since_midnight();
+        let night = if cfg.mode == super::AutoThemeMode::NightLight {
+            read_night_light_active()
+        } else {
+            false
+        };
+        super::resolve_base_mode(&cfg, raw, minutes, night)
+    }
+
     /// Reads the live Windows DWM colorization accent color.
     pub fn read_dwm_accent_color() -> RgbColor {
         unsafe {
@@ -986,7 +1309,7 @@ pub mod win {
 
     /// Initializes native Win32 menu theming at startup before any window or menu is created.
     pub fn init_native_menu_theme() -> ThemeMode {
-        let mode = read_system_theme_mode();
+        let mode = read_effective_system_mode();
         apply_native_menu_theme(mode);
         mode
     }
@@ -1146,5 +1469,156 @@ mod tests {
         }
         assert_eq!(BackdropKind::parse("opaque"), BackdropKind::None);
         assert_eq!(BackdropKind::parse("unknown"), BackdropKind::ClearGlass);
+    }
+
+    #[test]
+    fn schedule_mode_respects_configured_windows() {
+        let day = AutoThemeConfig {
+            mode: AutoThemeMode::Schedule,
+            dark_start_min: 9 * 60,
+            light_start_min: 17 * 60,
+        };
+        assert_eq!(schedule_mode_at(&day, 9 * 60), ThemeMode::Dark);
+        assert_eq!(schedule_mode_at(&day, 16 * 60 + 59), ThemeMode::Dark);
+        assert_eq!(schedule_mode_at(&day, 17 * 60), ThemeMode::Light);
+        assert_eq!(schedule_mode_at(&day, 8 * 60 + 59), ThemeMode::Light);
+
+        let night = AutoThemeConfig {
+            mode: AutoThemeMode::Schedule,
+            dark_start_min: 20 * 60,
+            light_start_min: 7 * 60,
+        };
+        assert_eq!(schedule_mode_at(&night, 20 * 60), ThemeMode::Dark);
+        assert_eq!(schedule_mode_at(&night, 6 * 60 + 59), ThemeMode::Dark);
+        assert_eq!(schedule_mode_at(&night, 7 * 60), ThemeMode::Light);
+        assert_eq!(schedule_mode_at(&night, 19 * 60 + 59), ThemeMode::Light);
+
+        let equal = AutoThemeConfig {
+            mode: AutoThemeMode::Schedule,
+            dark_start_min: 600,
+            light_start_min: 600,
+        };
+        assert_eq!(schedule_mode_at(&equal, 600), ThemeMode::Light);
+        assert_eq!(schedule_mode_at(&equal, 0), ThemeMode::Light);
+    }
+
+    fn wrap_night_light_inner(inner: &[u8]) -> Vec<u8> {
+        assert!(inner.len() < 0x80);
+        let mut out = vec![0x43, 0x42, 0x01, 0x00, 0x0A, 0x02, 0x01, 0x00, 0x2A, 0x06, 0x00];
+        out.extend_from_slice(&[0x2A, 0x2B, 0x0E]);
+        out.push(inner.len() as u8);
+        out.extend_from_slice(inner);
+        out.extend_from_slice(&[0x00, 0x00, 0x00]);
+        out
+    }
+
+    #[test]
+    fn parses_night_light_state_blob() {
+        let active: [u8; 40] = [
+            0x43, 0x42, 0x01, 0x00, 0x0A, 0x02, 0x01, 0x00, 0x2A, 0x06, 0xEF, 0xF7, 0xAF, 0xD9,
+            0x06, 0x2A, 0x2B, 0x0E, 0x12, 0x43, 0x42, 0x01, 0x00, 0x10, 0x00, 0xC6, 0x14, 0xE1,
+            0xCB, 0xF9, 0xAF, 0xDC, 0xDF, 0xE4, 0xEE, 0x01, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert!(parse_night_light_data(&active));
+
+        let inactive_inner = [0x43, 0x42, 0x01, 0x00, 0x00, 0x00];
+        assert!(!parse_night_light_data(&wrap_night_light_inner(
+            &inactive_inner
+        )));
+
+        assert!(!parse_night_light_data(&active[..active.len() - 1]));
+        let mut bad_header = active;
+        bad_header[0] = 0x00;
+        assert!(!parse_night_light_data(&bad_header));
+        let mut bad_trailing = active;
+        bad_trailing[active.len() - 1] = 0x01;
+        assert!(!parse_night_light_data(&bad_trailing));
+    }
+
+    #[test]
+    fn auto_theme_config_defaults_and_roundtrip() {
+        let default = AutoThemeConfig::default();
+        assert_eq!(default.mode, AutoThemeMode::System);
+        assert_eq!(default.dark_start_min, 1200);
+        assert_eq!(default.light_start_min, 420);
+        assert_eq!(parse_hhmm("7:05"), Some(425));
+        assert_eq!(parse_hhmm("20:00"), Some(1200));
+        assert_eq!(parse_hhmm("24:00"), None);
+        assert_eq!(format_hhmm(1500), "01:00");
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "win_lite_core_auto_theme_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let path = dir.join("auto_theme.json");
+        assert_eq!(load_auto_theme_from_path(&path), AutoThemeConfig::default());
+
+        let cfg = AutoThemeConfig {
+            mode: AutoThemeMode::NightLight,
+            dark_start_min: 21 * 60 + 15,
+            light_start_min: 6 * 60 + 30,
+        };
+        save_auto_theme_to_path(&path, &cfg).expect("save auto theme");
+        assert_eq!(load_auto_theme_from_path(&path), cfg);
+
+        let invalid_path = dir.join("invalid.json");
+        std::fs::write(
+            &invalid_path,
+            "{\"mode\":\"schedule\",\"dark_start\":\"25:99\",\"light_start\":\"06:30\"}",
+        )
+        .expect("write partial config");
+        let partial = load_auto_theme_from_path(&invalid_path);
+        assert_eq!(partial.mode, AutoThemeMode::Schedule);
+        assert_eq!(partial.dark_start_min, 1200);
+        assert_eq!(partial.light_start_min, 390);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&invalid_path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn resolve_base_mode_handles_each_mode() {
+        let system = AutoThemeConfig::default();
+        assert_eq!(
+            resolve_base_mode(&system, ThemeMode::Dark, 600, false),
+            ThemeMode::Dark
+        );
+        assert_eq!(
+            resolve_base_mode(&system, ThemeMode::Light, 600, true),
+            ThemeMode::Light
+        );
+
+        let schedule = AutoThemeConfig {
+            mode: AutoThemeMode::Schedule,
+            dark_start_min: 20 * 60,
+            light_start_min: 7 * 60,
+        };
+        assert_eq!(
+            resolve_base_mode(&schedule, ThemeMode::Light, 22 * 60, false),
+            ThemeMode::Dark
+        );
+        assert_eq!(
+            resolve_base_mode(&schedule, ThemeMode::Dark, 12 * 60, true),
+            ThemeMode::Light
+        );
+
+        let night = AutoThemeConfig {
+            mode: AutoThemeMode::NightLight,
+            ..AutoThemeConfig::default()
+        };
+        assert_eq!(
+            resolve_base_mode(&night, ThemeMode::Light, 0, true),
+            ThemeMode::Dark
+        );
+        assert_eq!(
+            resolve_base_mode(&night, ThemeMode::Dark, 0, false),
+            ThemeMode::Light
+        );
     }
 }

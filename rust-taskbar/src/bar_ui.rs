@@ -389,6 +389,7 @@ const TIMER_TOOLTIP: usize = 105;
 const TIMER_AUTOHIDE: usize = 106;
 const TIMER_AUTOHIDE_ANIM: usize = 107;
 const TIMER_PREVIEW_LEAVE: usize = 108;
+const TIMER_AUTO_THEME: usize = 109;
 
 fn autohide_window_y(bar_rc: RECT, pos: TaskbarPosition, progress: f32) -> i32 {
     // Keep at least 4 px inside the primary monitor so the window never crosses monitor boundaries,
@@ -2360,6 +2361,7 @@ pub fn run_taskbar() {
         let _ = SetTimer(hwnd, TIMER_CLOCK_STATUS, 1000, None);
         let _ = SetTimer(hwnd, TIMER_GUARDIAN, 5000, None);
         let _ = SetTimer(hwnd, TIMER_FULLSCREEN_CHECK, 2000, None);
+        let _ = SetTimer(hwnd, TIMER_AUTO_THEME, 5_000, None);
         if cfg.auto_hide {
             let _ = SetTimer(hwnd, TIMER_AUTOHIDE, 50, None);
         }
@@ -4437,6 +4439,16 @@ unsafe extern "system" fn bar_wnd_proc(
                 TIMER_FULLSCREEN_CHECK => {
                     check_fullscreen_state(hwnd);
                 }
+                TIMER_AUTO_THEME => {
+                    let current_mode = { bar_lock().lock().palette.mode };
+                    let preset = load_shared_theme_preset().unwrap_or_default();
+                    let eff = preset
+                        .effective_mode(win_lite_core::theme::win::read_effective_system_mode());
+                    if eff != current_mode {
+                        handle_flyout_command(hwnd, CMD_THEME_CHANGED);
+                        win_lite_core::theme::win::broadcast_theme_changed();
+                    }
+                }
                 TIMER_TOOLTIP => {
                     show_pending_tooltip(hwnd);
                 }
@@ -5121,6 +5133,7 @@ unsafe extern "system" fn bar_wnd_proc(
             let _ = KillTimer(hwnd, TIMER_AUTOHIDE);
             let _ = KillTimer(hwnd, TIMER_AUTOHIDE_ANIM);
             let _ = KillTimer(hwnd, TIMER_PREVIEW_LEAVE);
+            let _ = KillTimer(hwnd, TIMER_AUTO_THEME);
             PostQuitMessage(0);
             LRESULT(0)
         }

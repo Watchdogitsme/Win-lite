@@ -99,6 +99,7 @@ const HOTKEY_ID: i32 = 1;
 const TRAY_UID: u32 = 100;
 const TIMER_INIT_GUARD: usize = 1;
 const TIMER_GUARDIAN: usize = 2;
+const TIMER_AUTO_THEME: usize = 3;
 
 const MENU_START: usize = 1000;
 const MENU_OPEN: usize = 1001;
@@ -373,7 +374,7 @@ unsafe fn read_lparam_wide(lparam: LPARAM) -> Option<String> {
 
 unsafe fn sync_live_theme(hwnd: HWND, explicit_argb: Option<u32>) {
     let preset = load_shared_theme_preset().unwrap_or_default();
-    let sys_mode = theme::win::read_system_theme_mode();
+    let sys_mode = theme::win::read_effective_system_mode();
     let accent = match explicit_argb {
         Some(argb) => parse_colorization_argb(argb),
         None => theme::win::read_dwm_accent_color(),
@@ -429,7 +430,7 @@ pub fn run_gui(
 
     // Initialize native Win32 dark/light popup menu theming before creating windows or menus.
     let initial_preset = load_shared_theme_preset().unwrap_or_default();
-    let sys_mode = theme::win::read_system_theme_mode();
+    let sys_mode = theme::win::read_effective_system_mode();
     let sys_accent = theme::win::read_dwm_accent_color();
     let initial_theme_mode = initial_preset.effective_mode(sys_mode);
     let initial_palette = QuickSearchPalette::from_preset(initial_preset, sys_mode, sys_accent);
@@ -604,6 +605,7 @@ pub fn run_gui(
             }
             let _ = SetTimer(hwnd, TIMER_GUARDIAN, 15_000, None);
         }
+        let _ = SetTimer(hwnd, TIMER_AUTO_THEME, 5_000, None);
 
         if show_on_start {
             show_panel_unlocked(PanelMode::Spotlight, initial_scope_present(&APP_STATE), false);
@@ -1708,6 +1710,20 @@ unsafe extern "system" fn wnd_proc(
             let tid = wparam.0;
             if tid == TIMER_INIT_GUARD {
                 let _ = KillTimer(hwnd, TIMER_INIT_GUARD);
+            }
+            if tid == TIMER_AUTO_THEME {
+                let (preset, current_mode) = {
+                    let guard = APP_STATE.lock();
+                    guard
+                        .as_ref()
+                        .map(|s| (s.theme_preset, s.theme_mode))
+                        .unwrap_or((ThemePreset::default(), ThemeMode::Dark))
+                };
+                let eff = preset.effective_mode(theme::win::read_effective_system_mode());
+                if eff != current_mode {
+                    sync_live_theme(hwnd, None);
+                    theme::win::broadcast_theme_changed();
+                }
             }
             if tid == TIMER_INIT_GUARD || tid == TIMER_GUARDIAN {
                 let (freeze_search, freeze_start, persist, custom_exp) = {
@@ -3536,6 +3552,7 @@ unsafe extern "system" fn wnd_proc(
             STOP_BG_WORKERS.store(true, Ordering::SeqCst);
             let _ = KillTimer(hwnd, TIMER_INIT_GUARD);
             let _ = KillTimer(hwnd, TIMER_GUARDIAN);
+            let _ = KillTimer(hwnd, TIMER_AUTO_THEME);
             let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
             clip_win::unregister_clipboard_listener(hwnd);
             guardian::resume_all();
@@ -3674,7 +3691,7 @@ unsafe fn show_qs_menu(hwnd: HWND, pt: POINT, align: MenuAlign, items: &[MenuIte
         let guard = APP_STATE.lock();
         guard.as_ref().map(|s| s.theme_preset).unwrap_or_default()
     };
-    let sys_mode = theme::win::read_system_theme_mode();
+    let sys_mode = theme::win::read_effective_system_mode();
     let accent = theme::win::read_dwm_accent_color();
     PANEL_MENU_OPEN.store(true, Ordering::SeqCst);
     if from_tray {
