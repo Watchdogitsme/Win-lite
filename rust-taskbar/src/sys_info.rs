@@ -8,7 +8,8 @@ use rust_taskbar::model::{
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::mem::{size_of, zeroed};
+use std::mem::{size_of, zeroed, MaybeUninit};
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::{Interface, IUnknown, GUID, HRESULT, PCSTR, PCWSTR, PWSTR};
 use windows::Devices::Radios::{Radio, RadioKind, RadioState};
@@ -383,17 +384,15 @@ pub fn list_audio_output_devices() -> Vec<AudioDeviceInfo> {
 const CLSID_POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
 const IID_IPOLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
 
-struct RawComGuard(*mut c_void);
+struct RawComGuard(NonNull<c_void>);
 
 impl Drop for RawComGuard {
     fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                let vtbl = *(self.0 as *const *const usize);
-                let release: unsafe extern "system" fn(*mut c_void) -> u32 =
-                    std::mem::transmute(*vtbl.add(2));
-                let _ = release(self.0);
-            }
+        unsafe {
+            let vtbl = *self.0.cast::<*const usize>().as_ref();
+            let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*vtbl.add(2));
+            let _ = release(self.0.as_ptr());
         }
     }
 }
@@ -411,17 +410,20 @@ pub fn set_default_audio_output_device(device_id: &str) -> bool {
         else {
             return false;
         };
-        let mut raw_ptr: *mut c_void = std::ptr::null_mut();
-        if unk.query(&IID_IPOLICY_CONFIG, &mut raw_ptr).is_err() || raw_ptr.is_null() {
+        let mut raw_ptr = MaybeUninit::<*mut c_void>::zeroed();
+        if unk.query(&IID_IPOLICY_CONFIG, raw_ptr.as_mut_ptr()).is_err() {
             return false;
         }
-        let guard = RawComGuard(raw_ptr);
-        let vtbl = *(guard.0 as *const *const usize);
+        let Some(non_null) = NonNull::new(raw_ptr.assume_init()) else {
+            return false;
+        };
+        let guard = RawComGuard(non_null);
+        let vtbl = *guard.0.cast::<*const usize>().as_ref();
         type SetDefaultEndpointFn = unsafe extern "system" fn(*mut c_void, PCWSTR, u32) -> HRESULT;
         let set_default: SetDefaultEndpointFn = std::mem::transmute(*vtbl.add(13));
-        let r0 = set_default(guard.0, PCWSTR(id_w.as_ptr()), 0).is_ok(); // eConsole
-        let r1 = set_default(guard.0, PCWSTR(id_w.as_ptr()), 1).is_ok(); // eMultimedia
-        let _r2 = set_default(guard.0, PCWSTR(id_w.as_ptr()), 2).is_ok(); // eCommunications
+        let r0 = set_default(guard.0.as_ptr(), PCWSTR(id_w.as_ptr()), 0).is_ok(); // eConsole
+        let r1 = set_default(guard.0.as_ptr(), PCWSTR(id_w.as_ptr()), 1).is_ok(); // eMultimedia
+        let _r2 = set_default(guard.0.as_ptr(), PCWSTR(id_w.as_ptr()), 2).is_ok(); // eCommunications
         r0 || r1
     }
 }
@@ -745,53 +747,72 @@ pub fn query_wifi() -> WifiStatus {
         let mut neg_ver: u32 = 0;
         let mut handle = windows::Win32::Foundation::HANDLE::default();
         if WlanOpenHandle(2, None, &mut neg_ver, &mut handle) == 0 {
-            let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
-            if WlanEnumInterfaces(handle, None, &mut list_ptr) == 0 && !list_ptr.is_null() {
-                let count = (*list_ptr).dwNumberOfItems;
-                if count > 0 {
-                    status.available = true;
-                    let ifaces = std::slice::from_raw_parts(
-                        (*list_ptr).InterfaceInfo.as_ptr(),
-                        count as usize,
-                    );
-                    for iface in ifaces {
-                        if iface.isState == wlan_interface_state_connected {
-                            status.connected = true;
-                            status.ssid = "Wi-Fi".to_string();
-                            status.signal_quality = 100;
-                            let mut data_sz: u32 = 0;
-                            let mut data_ptr: *mut c_void = std::ptr::null_mut();
-                            if WlanQueryInterface(
-                                handle,
-                                &iface.InterfaceGuid,
-                                wlan_intf_opcode_current_connection,
-                                None,
-                                &mut data_sz,
-                                &mut data_ptr,
-                                None,
-                            ) == 0
-                                && !data_ptr.is_null()
-                            {
-                                let conn = &*(data_ptr as *const WLAN_CONNECTION_ATTRIBUTES);
-                                let ssid_len = (conn.wlanAssociationAttributes.dot11Ssid.uSSIDLength
-                                    as usize)
-                                    .min(32);
-                                let ssid_bytes =
-                                    &conn.wlanAssociationAttributes.dot11Ssid.ucSSID[..ssid_len];
-                                let parsed_ssid = String::from_utf8_lossy(ssid_bytes).into_owned();
-                                if !parsed_ssid.trim().is_empty() {
-                                    status.ssid = parsed_ssid;
+            let mut list_ptr = MaybeUninit::<*mut WLAN_INTERFACE_INFO_LIST>::zeroed();
+            if WlanEnumInterfaces(handle, None, list_ptr.as_mut_ptr()) == 0 {
+                if let Some(list_nn) = NonNull::new(list_ptr.assume_init()) {
+                    let list = list_nn.as_ref();
+                    let count = list.dwNumberOfItems;
+                    if count > 0 {
+                        status.available = true;
+                        let ifaces = std::slice::from_raw_parts(
+                            list.InterfaceInfo.as_ptr(),
+                            count as usize,
+                        );
+                        for iface in ifaces {
+                            if iface.isState == wlan_interface_state_connected {
+                                status.connected = true;
+                                status.ssid = "Wi-Fi".to_string();
+                                status.signal_quality = 100;
+                                let mut data_sz: u32 = 0;
+                                let mut data_ptr = MaybeUninit::<*mut c_void>::zeroed();
+                                if WlanQueryInterface(
+                                    handle,
+                                    &iface.InterfaceGuid,
+                                    wlan_intf_opcode_current_connection,
+                                    None,
+                                    &mut data_sz,
+                                    data_ptr.as_mut_ptr(),
+                                    None,
+                                ) == 0
+                                {
+                                    if let Some(data_nn) = NonNull::new(data_ptr.assume_init()) {
+                                        if (data_sz as usize)
+                                            >= size_of::<WLAN_CONNECTION_ATTRIBUTES>()
+                                        {
+                                            let conn = data_nn
+                                                .cast::<WLAN_CONNECTION_ATTRIBUTES>()
+                                                .as_ref();
+                                            let ssid_len = (conn
+                                                .wlanAssociationAttributes
+                                                .dot11Ssid
+                                                .uSSIDLength
+                                                as usize)
+                                                .min(32);
+                                            let ssid_bytes = &conn
+                                                .wlanAssociationAttributes
+                                                .dot11Ssid
+                                                .ucSSID[..ssid_len];
+                                            let parsed_ssid =
+                                                String::from_utf8_lossy(ssid_bytes).into_owned();
+                                            if !parsed_ssid.trim().is_empty() {
+                                                status.ssid = parsed_ssid;
+                                            }
+                                            status.signal_quality = conn
+                                                .wlanAssociationAttributes
+                                                .wlanSignalQuality
+                                                .min(100)
+                                                as u8;
+                                            got_wlan_attrs = true;
+                                        }
+                                        WlanFreeMemory(data_nn.as_ptr());
+                                    }
                                 }
-                                status.signal_quality =
-                                    conn.wlanAssociationAttributes.wlanSignalQuality.min(100) as u8;
-                                got_wlan_attrs = true;
-                                WlanFreeMemory(data_ptr);
+                                break;
                             }
-                            break;
                         }
                     }
+                    WlanFreeMemory(list_nn.as_ptr() as *const c_void);
                 }
-                WlanFreeMemory(list_ptr as *const c_void);
             }
             let _ = WlanCloseHandle(handle, None);
         }
@@ -824,138 +845,155 @@ pub fn list_wifi_networks(trigger_scan: bool) -> (Vec<WifiNetworkEntry>, bool) {
         let mut neg_ver: u32 = 0;
         let mut handle = windows::Win32::Foundation::HANDLE::default();
         if WlanOpenHandle(2, None, &mut neg_ver, &mut handle) == 0 {
-            let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
-            if WlanEnumInterfaces(handle, None, &mut list_ptr) == 0 && !list_ptr.is_null() {
-                let count = (*list_ptr).dwNumberOfItems;
-                if count > 0 {
-                    let ifaces = std::slice::from_raw_parts(
-                        (*list_ptr).InterfaceInfo.as_ptr(),
-                        count as usize,
-                    );
-                    for iface in ifaces {
-                        if trigger_scan {
-                            let scan_rc = WlanScan(handle, &iface.InterfaceGuid, None, None, None);
-                            if scan_rc == 0 {
-                                std::thread::sleep(std::time::Duration::from_millis(600));
-                            } else if scan_rc == 5 {
+            let mut list_ptr = MaybeUninit::<*mut WLAN_INTERFACE_INFO_LIST>::zeroed();
+            if WlanEnumInterfaces(handle, None, list_ptr.as_mut_ptr()) == 0 {
+                if let Some(list_nn) = NonNull::new(list_ptr.assume_init()) {
+                    let list = list_nn.as_ref();
+                    let count = list.dwNumberOfItems;
+                    if count > 0 {
+                        let ifaces = std::slice::from_raw_parts(
+                            list.InterfaceInfo.as_ptr(),
+                            count as usize,
+                        );
+                        for iface in ifaces {
+                            if trigger_scan {
+                                let scan_rc =
+                                    WlanScan(handle, &iface.InterfaceGuid, None, None, None);
+                                if scan_rc == 0 {
+                                    std::thread::sleep(std::time::Duration::from_millis(600));
+                                } else if scan_rc == 5 {
+                                    location_blocked = true;
+                                }
+                            }
+
+                            let mut net_list_ptr =
+                                MaybeUninit::<*mut WLAN_AVAILABLE_NETWORK_LIST>::zeroed();
+                            let rc = WlanGetAvailableNetworkList(
+                                handle,
+                                &iface.InterfaceGuid,
+                                0,
+                                None,
+                                net_list_ptr.as_mut_ptr(),
+                            );
+                            if rc == 0 {
+                                if let Some(net_list_nn) =
+                                    NonNull::new(net_list_ptr.assume_init())
+                                {
+                                    let net_list = net_list_nn.as_ref();
+                                    let ncount = net_list.dwNumberOfItems;
+                                    let nets = std::slice::from_raw_parts(
+                                        net_list.Network.as_ptr(),
+                                        ncount as usize,
+                                    );
+                                    for net in nets {
+                                        let slen = (net.dot11Ssid.uSSIDLength as usize).min(32);
+                                        if slen == 0 {
+                                            continue;
+                                        }
+                                        let ssid =
+                                            String::from_utf8_lossy(&net.dot11Ssid.ucSSID[..slen])
+                                                .into_owned();
+                                        if ssid.trim().is_empty() {
+                                            continue;
+                                        }
+                                        let key = ssid.to_ascii_lowercase();
+                                        let sig = net.wlanSignalQuality.min(100) as u8;
+                                        let secured = net.bSecurityEnabled.as_bool();
+                                        let has_profile =
+                                            (net.dwFlags & WLAN_AVAILABLE_NETWORK_HAS_PROFILE) != 0;
+                                        let connected = (net.dwFlags
+                                            & WLAN_AVAILABLE_NETWORK_CONNECTED)
+                                            != 0
+                                            || (cur_wifi.connected
+                                                && !cur_wifi.ssid.is_empty()
+                                                && ssid.eq_ignore_ascii_case(&cur_wifi.ssid));
+                                        if let Some(existing) = by_ssid.get_mut(&key) {
+                                            existing.connected |= connected;
+                                            existing.has_profile |= has_profile;
+                                            existing.in_range = true;
+                                            existing.secured |= secured;
+                                            existing.signal_quality =
+                                                existing.signal_quality.max(sig);
+                                        } else {
+                                            by_ssid.insert(
+                                                key,
+                                                WifiNetworkEntry {
+                                                    ssid,
+                                                    signal_quality: sig,
+                                                    secured,
+                                                    connected,
+                                                    in_range: true,
+                                                    has_profile,
+                                                },
+                                            );
+                                        }
+                                    }
+                                    WlanFreeMemory(net_list_nn.as_ptr() as *const c_void);
+                                }
+                            } else if rc == 5 {
                                 location_blocked = true;
                             }
-                        }
 
-                        let mut net_list_ptr: *mut WLAN_AVAILABLE_NETWORK_LIST =
-                            std::ptr::null_mut();
-                        let rc = WlanGetAvailableNetworkList(
-                            handle,
-                            &iface.InterfaceGuid,
-                            0,
-                            None,
-                            &mut net_list_ptr,
-                        );
-                        if rc == 0 && !net_list_ptr.is_null() {
-                            let ncount = (*net_list_ptr).dwNumberOfItems;
-                            let nets = std::slice::from_raw_parts(
-                                (*net_list_ptr).Network.as_ptr(),
-                                ncount as usize,
-                            );
-                            for net in nets {
-                                let slen = (net.dot11Ssid.uSSIDLength as usize).min(32);
-                                if slen == 0 {
-                                    continue;
-                                }
-                                let ssid = String::from_utf8_lossy(&net.dot11Ssid.ucSSID[..slen])
-                                    .into_owned();
-                                if ssid.trim().is_empty() {
-                                    continue;
-                                }
-                                let key = ssid.to_ascii_lowercase();
-                                let sig = net.wlanSignalQuality.min(100) as u8;
-                                let secured = net.bSecurityEnabled.as_bool();
-                                let has_profile =
-                                    (net.dwFlags & WLAN_AVAILABLE_NETWORK_HAS_PROFILE) != 0;
-                                let connected = (net.dwFlags & WLAN_AVAILABLE_NETWORK_CONNECTED)
-                                    != 0
-                                    || (cur_wifi.connected
-                                        && !cur_wifi.ssid.is_empty()
-                                        && ssid.eq_ignore_ascii_case(&cur_wifi.ssid));
-                                if let Some(existing) = by_ssid.get_mut(&key) {
-                                    existing.connected |= connected;
-                                    existing.has_profile |= has_profile;
-                                    existing.in_range = true;
-                                    existing.secured |= secured;
-                                    existing.signal_quality = existing.signal_quality.max(sig);
-                                } else {
-                                    by_ssid.insert(
-                                        key,
-                                        WifiNetworkEntry {
-                                            ssid,
-                                            signal_quality: sig,
-                                            secured,
-                                            connected,
-                                            in_range: true,
-                                            has_profile,
-                                        },
+                            let mut profile_list_ptr =
+                                MaybeUninit::<*mut WLAN_PROFILE_INFO_LIST>::zeroed();
+                            if WlanGetProfileList(
+                                handle,
+                                &iface.InterfaceGuid,
+                                None,
+                                profile_list_ptr.as_mut_ptr(),
+                            ) == 0
+                            {
+                                if let Some(profile_list_nn) =
+                                    NonNull::new(profile_list_ptr.assume_init())
+                                {
+                                    let profile_list = profile_list_nn.as_ref();
+                                    let pcount = profile_list.dwNumberOfItems;
+                                    let profiles = std::slice::from_raw_parts(
+                                        profile_list.ProfileInfo.as_ptr(),
+                                        pcount as usize,
                                     );
+                                    for prof in profiles {
+                                        let len = prof
+                                            .strProfileName
+                                            .iter()
+                                            .position(|&c| c == 0)
+                                            .unwrap_or(prof.strProfileName.len());
+                                        let name =
+                                            String::from_utf16_lossy(&prof.strProfileName[..len]);
+                                        if name.trim().is_empty() {
+                                            continue;
+                                        }
+                                        let key = name.to_ascii_lowercase();
+                                        if let Some(existing) = by_ssid.get_mut(&key) {
+                                            existing.has_profile = true;
+                                        } else if location_blocked {
+                                            let is_conn = cur_wifi.connected
+                                                && !cur_wifi.ssid.is_empty()
+                                                && name.eq_ignore_ascii_case(&cur_wifi.ssid);
+                                            by_ssid.insert(
+                                                key,
+                                                WifiNetworkEntry {
+                                                    ssid: name,
+                                                    signal_quality: if is_conn {
+                                                        cur_wifi.signal_quality
+                                                    } else {
+                                                        0
+                                                    },
+                                                    secured: true,
+                                                    connected: is_conn,
+                                                    in_range: is_conn,
+                                                    has_profile: true,
+                                                },
+                                            );
+                                        }
+                                    }
+                                    WlanFreeMemory(profile_list_nn.as_ptr() as *const c_void);
                                 }
                             }
-                            WlanFreeMemory(net_list_ptr as *const c_void);
-                        } else if rc == 5 {
-                            location_blocked = true;
-                        }
-
-                        let mut profile_list_ptr: *mut WLAN_PROFILE_INFO_LIST =
-                            std::ptr::null_mut();
-                        if WlanGetProfileList(
-                            handle,
-                            &iface.InterfaceGuid,
-                            None,
-                            &mut profile_list_ptr,
-                        ) == 0
-                            && !profile_list_ptr.is_null()
-                        {
-                            let pcount = (*profile_list_ptr).dwNumberOfItems;
-                            let profiles = std::slice::from_raw_parts(
-                                (*profile_list_ptr).ProfileInfo.as_ptr(),
-                                pcount as usize,
-                            );
-                            for prof in profiles {
-                                let len = prof
-                                    .strProfileName
-                                    .iter()
-                                    .position(|&c| c == 0)
-                                    .unwrap_or(prof.strProfileName.len());
-                                let name = String::from_utf16_lossy(&prof.strProfileName[..len]);
-                                if name.trim().is_empty() {
-                                    continue;
-                                }
-                                let key = name.to_ascii_lowercase();
-                                if let Some(existing) = by_ssid.get_mut(&key) {
-                                    existing.has_profile = true;
-                                } else if location_blocked {
-                                    let is_conn = cur_wifi.connected
-                                        && !cur_wifi.ssid.is_empty()
-                                        && name.eq_ignore_ascii_case(&cur_wifi.ssid);
-                                    by_ssid.insert(
-                                        key,
-                                        WifiNetworkEntry {
-                                            ssid: name,
-                                            signal_quality: if is_conn {
-                                                cur_wifi.signal_quality
-                                            } else {
-                                                0
-                                            },
-                                            secured: true,
-                                            connected: is_conn,
-                                            in_range: is_conn,
-                                            has_profile: true,
-                                        },
-                                    );
-                                }
-                            }
-                            WlanFreeMemory(profile_list_ptr as *const c_void);
                         }
                     }
+                    WlanFreeMemory(list_nn.as_ptr() as *const c_void);
                 }
-                WlanFreeMemory(list_ptr as *const c_void);
             }
             let _ = WlanCloseHandle(handle, None);
         }
@@ -1001,21 +1039,24 @@ pub fn connect_wifi_profile(ssid: &str) -> bool {
             return false;
         }
         let mut ok = false;
-        let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
-        if WlanEnumInterfaces(handle, None, &mut list_ptr) == 0 && !list_ptr.is_null() {
-            if (*list_ptr).dwNumberOfItems > 0 {
-                let iface = &(*list_ptr).InterfaceInfo[0];
-                let params = WLAN_CONNECTION_PARAMETERS {
-                    wlanConnectionMode: wlan_connection_mode_profile,
-                    strProfile: PCWSTR(profile_w.as_ptr()),
-                    pDot11Ssid: std::ptr::null_mut(),
-                    pDesiredBssidList: std::ptr::null_mut(),
-                    dot11BssType: dot11_BSS_type_any,
-                    dwFlags: 0,
-                };
-                ok = WlanConnect(handle, &iface.InterfaceGuid, &params, None) == 0;
+        let mut list_ptr = MaybeUninit::<*mut WLAN_INTERFACE_INFO_LIST>::zeroed();
+        if WlanEnumInterfaces(handle, None, list_ptr.as_mut_ptr()) == 0 {
+            if let Some(list_nn) = NonNull::new(list_ptr.assume_init()) {
+                let list = list_nn.as_ref();
+                if list.dwNumberOfItems > 0 {
+                    let iface = &list.InterfaceInfo[0];
+                    let params = WLAN_CONNECTION_PARAMETERS {
+                        wlanConnectionMode: wlan_connection_mode_profile,
+                        strProfile: PCWSTR(profile_w.as_ptr()),
+                        pDot11Ssid: std::ptr::null_mut(),
+                        pDesiredBssidList: std::ptr::null_mut(),
+                        dot11BssType: dot11_BSS_type_any,
+                        dwFlags: 0,
+                    };
+                    ok = WlanConnect(handle, &iface.InterfaceGuid, &params, None) == 0;
+                }
+                WlanFreeMemory(list_nn.as_ptr() as *const c_void);
             }
-            WlanFreeMemory(list_ptr as *const c_void);
         }
         let _ = WlanCloseHandle(handle, None);
         ok
@@ -1030,13 +1071,16 @@ pub fn disconnect_wifi() -> bool {
             return false;
         }
         let mut ok = false;
-        let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
-        if WlanEnumInterfaces(handle, None, &mut list_ptr) == 0 && !list_ptr.is_null() {
-            if (*list_ptr).dwNumberOfItems > 0 {
-                let iface = &(*list_ptr).InterfaceInfo[0];
-                ok = WlanDisconnect(handle, &iface.InterfaceGuid, None) == 0;
+        let mut list_ptr = MaybeUninit::<*mut WLAN_INTERFACE_INFO_LIST>::zeroed();
+        if WlanEnumInterfaces(handle, None, list_ptr.as_mut_ptr()) == 0 {
+            if let Some(list_nn) = NonNull::new(list_ptr.assume_init()) {
+                let list = list_nn.as_ref();
+                if list.dwNumberOfItems > 0 {
+                    let iface = &list.InterfaceInfo[0];
+                    ok = WlanDisconnect(handle, &iface.InterfaceGuid, None) == 0;
+                }
+                WlanFreeMemory(list_nn.as_ptr() as *const c_void);
             }
-            WlanFreeMemory(list_ptr as *const c_void);
         }
         let _ = WlanCloseHandle(handle, None);
         ok
@@ -1210,13 +1254,14 @@ pub fn query_power_mode() -> Option<PowerMode> {
         return Some(mode);
     }
     unsafe {
-        let mut guid_ptr: *mut GUID = std::ptr::null_mut();
-        if PowerGetActiveScheme(None, &mut guid_ptr).is_err() || guid_ptr.is_null() {
+        let mut guid_ptr = MaybeUninit::<*mut GUID>::zeroed();
+        if PowerGetActiveScheme(None, guid_ptr.as_mut_ptr()).is_err() {
             return None;
         }
-        let g = *guid_ptr;
+        let guid_nn = NonNull::new(guid_ptr.assume_init())?;
+        let g = *guid_nn.as_ref();
         let _ = windows::Win32::Foundation::LocalFree(
-            windows::Win32::Foundation::HLOCAL(guid_ptr as *mut c_void),
+            windows::Win32::Foundation::HLOCAL(guid_nn.as_ptr() as *mut c_void),
         );
         if g == GUID_POWER_SAVER {
             Some(PowerMode::PowerSaver)
