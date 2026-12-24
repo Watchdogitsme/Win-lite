@@ -1095,3 +1095,221 @@ pub fn schedule_self_delete(install_dir: &Path) {
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
 }
+
+
+#[cfg(test)]
+mod association_integration_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    // These fixtures are deliberately outside Software\Classes. No installed
+    // ProgIDs, Explorer settings, or Win-Lite process are changed during tests.
+    struct RegistryFixture {
+        root: String,
+    }
+
+    impl RegistryFixture {
+        fn new() -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = format!(
+                r"Software\WinLiteAssociationTests\fixture-{}-{nonce}",
+                std::process::id()
+            );
+            assert!(!reg_key_exists(&root).unwrap());
+            let fixture = Self { root };
+            reg_set_sz(&fixture.root, Some("Fixture"), "Win-Lite test only").unwrap();
+            fixture
+        }
+
+        fn class_paths(&self, name: &str) -> (String, String, String) {
+            let root = format!(r"{}\{name}", self.root);
+            let shell = format!(r"{root}\shell");
+            let open = format!(r"{shell}\open");
+            (root, shell, open)
+        }
+
+        fn finish(self) {
+            let path = self.root.clone();
+            drop(self);
+            assert!(!reg_key_exists(&path).unwrap(), "test fixture remained");
+        }
+    }
+
+    impl Drop for RegistryFixture {
+        fn drop(&mut self) {
+            // Only the uniquely named fixture subtree is removed, even if a
+            // test assertion panics. Never delete the shared parent.
+            reg_delete_tree(&self.root);
+            if reg_key_exists(&self.root).unwrap_or(true) {
+                reg_delete_fallback(&self.root, false);
+            }
+        }
+    }
+
+    #[test]
+    fn native_uninstall_removes_all_five_broken_associations() {
+        let fixture = RegistryFixture::new();
+        let broken = r#""C:\WinLiteTestFixture\rust-explorer.exe" "%1""#;
+        let unrelated = r#""C:\WinLiteTestFixture\ThirdParty.exe" "%1""#;
+        for name in ["Folder", "Directory", "Drive"] {
+            let (root, shell, open) = fixture.class_paths(name);
+            let command = format!(r"{open}\command");
+            let other = format!(r"{shell}\ThirdPartyVerb\command");
+            reg_set_sz(&command, None, broken).unwrap();
+            reg_set_sz(&other, None, unrelated).unwrap();
+            reg_set_sz(&shell, Some("UnrelatedSetting"), "keep").unwrap();
+            if name == "Folder" {
+                reg_set_sz(&command, Some("DelegateExecute"), "").unwrap();
+            } else {
+                reg_set_sz(&shell, None, "open").unwrap();
+                assert_eq!(reg_read_sz(&shell, None).unwrap().as_deref(), Some("open"));
+            }
+            assert!(reg_key_exists(&open).unwrap());
+            assert_eq!(
+                reg_read_sz(&command, None).unwrap().as_deref(),
+                Some(broken)
+            );
+
+            cleanup_open_assoc(&root, &shell, &open).unwrap();
+
+            assert!(!reg_key_exists(&open).unwrap(), "{name} open tree remained");
+            assert_eq!(
+                reg_read_sz(&shell, None).unwrap(),
+                None,
+                "{name} default remained"
+            );
+            assert_eq!(
+                reg_read_sz(&other, None).unwrap().as_deref(),
+                Some(unrelated)
+            );
+            assert_eq!(
+                reg_read_sz(&shell, Some("UnrelatedSetting"))
+                    .unwrap()
+                    .as_deref(),
+                Some("keep")
+            );
+        }
+
+        // Preserve a complete unrelated Open registration as well as sibling
+        // verbs, and do not restore an older association backup over it.
+        let (root, shell, open) = fixture.class_paths("CurrentThirdParty");
+        let command = format!(r"{open}\command");
+        reg_set_sz(&shell, None, "open").unwrap();
+        reg_set_sz(&command, None, unrelated).unwrap();
+        cleanup_open_assoc(&root, &shell, &open).unwrap();
+        assert!(reg_key_exists(&open).unwrap());
+        assert_eq!(reg_read_sz(&shell, None).unwrap().as_deref(), Some("open"));
+        assert_eq!(
+            reg_read_sz(&command, None).unwrap().as_deref(),
+            Some(unrelated)
+        );
+        assert!(!should_restore_explorer_backup(&shell, &open).unwrap());
+        fixture.finish();
+    }
+
+    #[test]
+    fn native_post_backup_cleanup_removes_dangling_open_default() {
+        let fixture = RegistryFixture::new();
+        let (root, shell, open) = fixture.class_paths("Directory");
+        let command = format!(r"{open}\command");
+        // The old post-import cleanup would only examine a Win-Lite command,
+        // not an orphaned default that a previously accepted backup imprints.
+        reg_set_sz(&shell, None, "open").unwrap();
+        reg_set_sz(
+            &command,
+            None,
+            r#""C:\WinLiteTestFixture\rust-explorer.exe" "%1""#,
+        )
+        .unwrap();
+        cleanup_open_assoc(&root, &shell, &open).unwrap();
+        assert!(!reg_key_exists(&open).unwrap());
+        assert!(should_restore_explorer_backup(&shell, &open).unwrap());
+
+        struct TempBackup(PathBuf);
+        impl Drop for TempBackup {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let path = std::env::temp_dir().join(format!(
+            "win-lite-association-test-{}.reg",
+            fixture.root.rsplit('\\').next().unwrap()
+        ));
+        assert!(!path.exists());
+        let text = format!(
+            "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_CURRENT_USER\\{shell}]\r\n@=\"open\"\r\n\"FromBackup\"=\"keep\"\r\n"
+        );
+        let bytes = [0xFEFFu16]
+            .into_iter()
+            .chain(text.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let backup = TempBackup(path);
+        file.write_all(&bytes).unwrap();
+        drop(file);
+        restore_hkcu_backup_if_clean(&backup.0);
+        assert_eq!(reg_read_sz(&shell, None).unwrap().as_deref(), Some("open"));
+        assert!(!reg_key_exists(&open).unwrap());
+        assert!(
+            !reg_read_sz(&command, None)
+                .unwrap()
+                .as_deref()
+                .is_some_and(crate::reg_safety::is_winlite_explorer_command),
+            "old post-import command-only predicate would unexpectedly have cleaned this state"
+        );
+
+        cleanup_open_assoc(&root, &shell, &open).unwrap();
+
+        assert_eq!(reg_read_sz(&shell, None).unwrap(), None);
+        assert!(!reg_key_exists(&open).unwrap());
+        assert_eq!(
+            reg_read_sz(&shell, Some("FromBackup")).unwrap().as_deref(),
+            Some("keep")
+        );
+        // Running the same final cleanup again must be harmless.
+        cleanup_open_assoc(&root, &shell, &open).unwrap();
+        assert_eq!(
+            reg_read_sz(&shell, Some("FromBackup")).unwrap().as_deref(),
+            Some("keep")
+        );
+        fixture.finish();
+    }
+
+    #[test]
+    fn native_reg_exe_fallback_deletes_only_the_requested_value_or_tree() {
+        let fixture = RegistryFixture::new();
+        let (_, shell, open) = fixture.class_paths("Drive");
+        let command = format!(r"{open}\command");
+        let sibling = format!(r"{shell}\OtherVerb\command");
+        reg_set_sz(&shell, None, "open").unwrap();
+        reg_set_sz(&shell, Some("UnrelatedSetting"), "keep").unwrap();
+        reg_set_sz(&command, None, "rust-explorer.exe").unwrap();
+        reg_set_sz(&sibling, None, "ThirdParty.exe").unwrap();
+
+        reg_delete_fallback(&shell, true);
+        assert_eq!(reg_read_sz(&shell, None).unwrap(), None);
+        assert!(reg_key_exists(&open).unwrap());
+        reg_delete_fallback(&open, false);
+        assert!(!reg_key_exists(&open).unwrap());
+        assert_eq!(
+            reg_read_sz(&sibling, None).unwrap().as_deref(),
+            Some("ThirdParty.exe")
+        );
+        assert_eq!(
+            reg_read_sz(&shell, Some("UnrelatedSetting"))
+                .unwrap()
+                .as_deref(),
+            Some("keep")
+        );
+        fixture.finish();
+    }
+}
