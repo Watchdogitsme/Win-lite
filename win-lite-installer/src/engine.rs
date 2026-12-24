@@ -2,7 +2,7 @@
 
 use crate::bundle::{unpack_bundle, BundledFile, SUITE_BINARIES};
 use crate::plan::InstallOptions;
-use crate::reg_safety::{is_winlite_explorer_command, reg_file_is_poisoned};
+use crate::reg_safety::{open_cleanup, reg_file_is_poisoned, OpenOverride};
 use std::fs;
 use std::mem::{size_of, zeroed};
 use std::os::windows::process::CommandExt;
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use win_lite_core::guardian::{snapshot_processes, terminate_pid};
 use win_lite_core::win_util::to_wide;
 use windows::core::{Interface, GUID, PCWSTR, PWSTR};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HWND, WIN32_ERROR};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
@@ -25,7 +25,7 @@ use windows::Win32::System::Registry::{
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_Startup, IShellLinkW, SHChangeNotify,
     SHGetKnownFolderPath, ShellExecuteW, ShellLink, KF_FLAG_DEFAULT, SHCNE_ASSOCCHANGED,
-    SHCNF_IDLIST,
+    SHCNF_FLUSH, SHCNF_IDLIST,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -42,6 +42,7 @@ const BG_QS_SUBKEY: &str = r"Software\Classes\Directory\Background\shell\QuickSe
 const FOLDER_SUBKEY: &str = r"Software\Classes\Folder";
 const FOLDER_SHELL_SUBKEY: &str = r"Software\Classes\Folder\shell";
 const FOLDER_OPEN_SUBKEY: &str = r"Software\Classes\Folder\shell\open";
+const DIR_SUBKEY: &str = r"Software\Classes\Directory";
 const DIR_SHELL_SUBKEY: &str = r"Software\Classes\Directory\shell";
 const DIR_OPEN_SUBKEY: &str = r"Software\Classes\Directory\shell\open";
 const DRIVE_SUBKEY: &str = r"Software\Classes\Drive";
@@ -239,7 +240,33 @@ fn reg_set_dword(subkey: &str, value_name: &str, value: u32) -> Result<(), Strin
     Ok(())
 }
 
-fn reg_read_sz(subkey: &str, value_name: Option<&str>) -> Option<String> {
+fn registry_missing(status: WIN32_ERROR) -> bool {
+    status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND
+}
+
+fn reg_key_exists(subkey: &str) -> Result<bool, String> {
+    let subkey_w = to_wide(subkey);
+    unsafe {
+        let mut hkey = zeroed();
+        let status = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        );
+        if status.is_ok() {
+            let _ = RegCloseKey(hkey);
+            Ok(true)
+        } else if registry_missing(status) {
+            Ok(false)
+        } else {
+            Err(format!("Could not read HKCU\\{subkey}: {status:?}"))
+        }
+    }
+}
+
+fn reg_read_sz(subkey: &str, value_name: Option<&str>) -> Result<Option<String>, String> {
     let subkey_w = to_wide(subkey);
     let name_w = value_name.map(to_wide);
     let name_ptr = name_w
@@ -248,58 +275,71 @@ fn reg_read_sz(subkey: &str, value_name: Option<&str>) -> Option<String> {
         .unwrap_or(PCWSTR::null());
     unsafe {
         let mut hkey = zeroed();
-        if RegOpenKeyExW(
+        let status = RegOpenKeyExW(
             HKEY_CURRENT_USER,
             PCWSTR(subkey_w.as_ptr()),
             0,
             KEY_QUERY_VALUE,
             &mut hkey,
-        )
-        .is_err()
-        {
-            return None;
+        );
+        if registry_missing(status) {
+            return Ok(None);
         }
-        let mut bytes_sz = 0u32;
-        let mut rtype = REG_SZ;
-        if RegQueryValueExW(
-            hkey,
-            name_ptr,
-            None,
-            Some(&mut rtype),
-            None,
-            Some(&mut bytes_sz),
-        )
-        .is_err()
-            || (rtype != REG_SZ && rtype != REG_EXPAND_SZ)
-        {
-            let _ = RegCloseKey(hkey);
-            return None;
+        if status.is_err() {
+            return Err(format!("Could not read HKCU\\{subkey}: {status:?}"));
         }
-        if bytes_sz == 0 {
-            let _ = RegCloseKey(hkey);
-            return Some(String::new());
-        }
-        let u16_cap = (bytes_sz as usize + 1) / size_of::<u16>();
-        let mut buf = vec![0u16; u16_cap];
-        let ok = RegQueryValueExW(
-            hkey,
-            name_ptr,
-            None,
-            Some(&mut rtype),
-            Some(buf.as_mut_ptr() as *mut u8),
-            Some(&mut bytes_sz),
-        )
-        .is_ok();
+        let result = (|| {
+            let mut bytes_sz = 0u32;
+            let mut rtype = REG_SZ;
+            let status = RegQueryValueExW(
+                hkey,
+                name_ptr,
+                None,
+                Some(&mut rtype),
+                None,
+                Some(&mut bytes_sz),
+            );
+            if registry_missing(status) {
+                return Ok(None);
+            }
+            if status.is_err() {
+                return Err(format!("Could not query HKCU\\{subkey}: {status:?}"));
+            }
+            // An unexpected type is not an executable or delegate registration.
+            if rtype != REG_SZ && rtype != REG_EXPAND_SZ {
+                return Ok(None);
+            }
+            if bytes_sz == 0 {
+                return Ok(Some(String::new()));
+            }
+            let u16_cap = (bytes_sz as usize + 1) / size_of::<u16>();
+            let mut buf = vec![0u16; u16_cap];
+            let status = RegQueryValueExW(
+                hkey,
+                name_ptr,
+                None,
+                Some(&mut rtype),
+                Some(buf.as_mut_ptr() as *mut u8),
+                Some(&mut bytes_sz),
+            );
+            if registry_missing(status) {
+                return Ok(None);
+            }
+            if status.is_err() {
+                return Err(format!("Could not query HKCU\\{subkey}: {status:?}"));
+            }
+            if rtype != REG_SZ && rtype != REG_EXPAND_SZ {
+                return Ok(None);
+            }
+            let u16_len = (bytes_sz as usize / size_of::<u16>()).min(buf.len());
+            let nul = buf[..u16_len]
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(u16_len);
+            Ok(Some(String::from_utf16_lossy(&buf[..nul])))
+        })();
         let _ = RegCloseKey(hkey);
-        if !ok || (rtype != REG_SZ && rtype != REG_EXPAND_SZ) {
-            return None;
-        }
-        let u16_len = (bytes_sz as usize / size_of::<u16>()).min(buf.len());
-        let nul = buf[..u16_len]
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(u16_len);
-        Some(String::from_utf16_lossy(&buf[..nul]))
+        result
     }
 }
 
@@ -336,7 +376,8 @@ fn reg_delete_default_value(subkey: &str) {
         )
         .is_ok()
         {
-            let _ = RegDeleteValueW(hkey, PCWSTR::null());
+            let default_value = to_wide("");
+            let _ = RegDeleteValueW(hkey, PCWSTR(default_value.as_ptr()));
             let _ = RegCloseKey(hkey);
         }
     }
@@ -397,50 +438,103 @@ fn extract_cmd_executable(cmd: &str) -> &str {
     }
 }
 
-/// Removes legacy Win-Lite (or broken empty-`DelegateExecute`) hijacks under
-/// `HKCU\Software\Classes\Folder\shell\open`, restoring Control Panel & virtual shell folders.
-fn cleanup_legacy_folder_assoc() {
-    let cmd_key = format!(r"{FOLDER_OPEN_SUBKEY}\command");
-    let default_cmd = reg_read_sz(&cmd_key, None);
-    let delegate = reg_read_sz(&cmd_key, Some("DelegateExecute"));
-
-    let is_winlite = default_cmd
-        .as_deref()
-        .is_some_and(is_winlite_explorer_command);
-    let is_broken_empty_delegate = delegate.as_deref() == Some("")
-        && match default_cmd.as_deref().map(str::trim) {
-            None | Some("") => true,
-            Some(cmd) => {
-                let exe = extract_cmd_executable(cmd);
-                !exe.is_empty() && !exe.contains('%') && !Path::new(exe).exists()
-            }
-        };
-
-    if is_winlite || is_broken_empty_delegate {
-        reg_delete_tree(FOLDER_OPEN_SUBKEY);
-        reg_delete_empty_key(FOLDER_SHELL_SUBKEY);
-        reg_delete_empty_key(FOLDER_SUBKEY);
+/// Match the documented manual recovery and verify the native deletion actually
+/// took effect before removing the executables. The reg.exe fallback uses only
+/// the same exact HKCU key/value and never touches HKLM or the rest of a class.
+fn reg_delete_fallback(subkey: &str, default_only: bool) {
+    let mut command = Command::new("reg.exe");
+    command.args(["delete", &format!(r"HKCU\{subkey}")]);
+    if default_only {
+        command.arg("/ve");
     }
+    let _ = command
+        .arg("/f")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
 }
 
-fn remove_explorer_shell_assoc(force_cleanup: bool) {
-    cleanup_legacy_folder_assoc();
-    for (shell_sub, open_sub, root_sub_opt) in [
-        (DIR_SHELL_SUBKEY, DIR_OPEN_SUBKEY, None),
-        (DRIVE_SHELL_SUBKEY, DRIVE_OPEN_SUBKEY, Some(DRIVE_SUBKEY)),
-    ] {
-        let cmd = reg_read_sz(&format!(r"{open_sub}\command"), None);
-        if force_cleanup || cmd.as_deref().is_some_and(is_winlite_explorer_command) {
-            reg_delete_tree(open_sub);
-            if reg_read_sz(shell_sub, None).is_some_and(|v| v.eq_ignore_ascii_case("open")) {
-                reg_delete_default_value(shell_sub);
-            }
-            if let Some(root_sub) = root_sub_opt {
-                reg_delete_empty_key(shell_sub);
-                reg_delete_empty_key(root_sub);
-            }
+fn cleanup_open_assoc(root: &str, shell: &str, open: &str) -> Result<(), String> {
+    let cmd_key = format!(r"{open}\command");
+    let default_verb = reg_read_sz(shell, None)?;
+    let command = reg_read_sz(&cmd_key, None)?;
+    let delegate = reg_read_sz(&cmd_key, Some("DelegateExecute"))?;
+    let command_executable_missing = command.as_deref().is_some_and(|cmd| {
+        let exe = extract_cmd_executable(cmd);
+        // Do not mistake PATH-resolved executables or environment variables for
+        // missing files.
+        !exe.is_empty()
+            && Path::new(exe).is_absolute()
+            && !exe.contains('%')
+            && !Path::new(exe).exists()
+    });
+    let has_other_handler = reg_read_sz(open, Some("ExplorerCommandHandler"))?
+        .is_some_and(|v| !v.trim().is_empty())
+        || reg_read_sz(open, Some("SubCommands"))?.is_some_and(|v| !v.trim().is_empty())
+        || reg_read_sz(open, Some("ExtendedSubCommandsKey"))?.is_some_and(|v| !v.trim().is_empty())
+        || reg_read_sz(&format!(r"{open}\DropTarget"), Some("CLSID"))?
+            .is_some_and(|v| !v.trim().is_empty())
+        || reg_key_exists(&format!(r"{open}\shell"))?
+        || reg_key_exists(&format!(r"{open}\ddeexec"))?;
+    let cleanup = open_cleanup(&OpenOverride {
+        default_verb: default_verb.as_deref(),
+        open_exists: reg_key_exists(open)?,
+        command_exists: reg_key_exists(&cmd_key)?,
+        command: command.as_deref(),
+        delegate: delegate.as_deref(),
+        other_handler: has_other_handler,
+        command_executable_missing,
+    });
+    if cleanup.remove_open {
+        reg_delete_tree(open);
+        if reg_key_exists(open)? {
+            reg_delete_fallback(open, false);
+        }
+        if reg_key_exists(open)? {
+            return Err(format!(
+                "Unable to restore Explorer: HKCU\\{open} still exists. Win-Lite files have been kept."
+            ));
         }
     }
+    if cleanup.remove_default_verb {
+        let is_open = || -> Result<bool, String> {
+            Ok(reg_read_sz(shell, None)?.is_some_and(|v| v.eq_ignore_ascii_case("open")))
+        };
+        if is_open()? {
+            reg_delete_default_value(shell);
+        }
+        if is_open()? {
+            reg_delete_fallback(shell, true);
+        }
+        if is_open()? {
+            return Err(format!(
+                "Unable to restore Explorer: HKCU\\{shell} still selects open. Win-Lite files have been kept."
+            ));
+        }
+    }
+    if cleanup.remove_open || cleanup.remove_default_verb {
+        reg_delete_empty_key(shell);
+        reg_delete_empty_key(root);
+    }
+    Ok(())
+}
+
+fn cleanup_legacy_folder_assoc() -> Result<(), String> {
+    cleanup_open_assoc(FOLDER_SUBKEY, FOLDER_SHELL_SUBKEY, FOLDER_OPEN_SUBKEY)
+}
+
+fn remove_explorer_shell_assoc() -> Result<(), String> {
+    cleanup_legacy_folder_assoc()?;
+    cleanup_open_assoc(DIR_SUBKEY, DIR_SHELL_SUBKEY, DIR_OPEN_SUBKEY)?;
+    cleanup_open_assoc(DRIVE_SUBKEY, DRIVE_SHELL_SUBKEY, DRIVE_OPEN_SUBKEY)
+}
+
+/// Do not re-import the old class backup over a newer, unrelated custom
+/// handler the user has selected since installing Win-Lite.
+fn should_restore_explorer_backup(shell: &str, open: &str) -> Result<bool, String> {
+    Ok(!reg_key_exists(open)? && reg_read_sz(shell, None)?.is_none())
 }
 
 fn backup_hkcu_key_if_clean(subkey: &str, dest_file: &Path) {
@@ -559,7 +653,7 @@ fn create_shortcut(
 
 fn notify_shell_assoc_changed() {
     unsafe {
-        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSH, None, None);
     }
 }
 
@@ -616,7 +710,7 @@ pub fn run_install(
         .map_err(|e| format!("failed creating {}: {e}", bin_dir.display()))?;
     fs::create_dir_all(&backup_dir)
         .map_err(|e| format!("failed creating {}: {e}", backup_dir.display()))?;
-    cleanup_legacy_folder_assoc();
+    cleanup_legacy_folder_assoc()?;
     let legacy_folder_bak = backup_dir.join("hkcu_folder.reg");
     if legacy_folder_bak.exists() {
         if fs::read(&legacy_folder_bak)
@@ -704,7 +798,7 @@ pub fn run_install(
         reg_set_sz(&drive_cmd_key, None, &cmd)?;
         reg_delete_value(&drive_cmd_key, "DelegateExecute");
     } else {
-        remove_explorer_shell_assoc(false);
+        remove_explorer_shell_assoc()?;
     }
 
     if opts.install_taskbar && opts.start_with_windows {
@@ -918,18 +1012,22 @@ pub fn run_uninstall(
     reg_delete_value(RUN_SUBKEY, "RustTaskbar");
     reg_delete_tree(DIR_QS_SUBKEY);
     reg_delete_tree(BG_QS_SUBKEY);
-    remove_explorer_shell_assoc(true);
+    remove_explorer_shell_assoc()?;
     reg_delete_value(EXPLORER_POLICY_SUBKEY, "DisableSearchBoxSuggestions");
     reg_delete_value(SEARCH_SUBKEY, "IsDynamicSearchBoxEnabled");
     reg_delete_value(SEARCH_SUBKEY, "SearchboxTaskbarMode");
     reg_delete_value(SEARCH_SUBKEY, "SearchboxTaskbarModeCache");
 
     restore_hkcu_backup_if_clean(&backup_dir.join("hkcu_search.reg"));
-    restore_hkcu_backup_if_clean(&backup_dir.join("hkcu_directory.reg"));
-    restore_hkcu_backup_if_clean(&backup_dir.join("hkcu_drive.reg"));
+    if should_restore_explorer_backup(DIR_SHELL_SUBKEY, DIR_OPEN_SUBKEY)? {
+        restore_hkcu_backup_if_clean(&backup_dir.join("hkcu_directory.reg"));
+    }
+    if should_restore_explorer_backup(DRIVE_SHELL_SUBKEY, DRIVE_OPEN_SUBKEY)? {
+        restore_hkcu_backup_if_clean(&backup_dir.join("hkcu_drive.reg"));
+    }
     // Safety belt: never leave any `rust-explorer` or poisoned `Folder\shell\open` entry behind
     // even if a backup existed on disk.
-    remove_explorer_shell_assoc(false);
+    remove_explorer_shell_assoc()?;
     notify_shell_assoc_changed();
 
     on_progress(0.65, "Removing Start Menu & Desktop shortcuts...");
@@ -996,4 +1094,222 @@ pub fn schedule_self_delete(install_dir: &Path) {
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
+}
+
+
+#[cfg(test)]
+mod association_integration_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    // These fixtures are deliberately outside Software\Classes. No installed
+    // ProgIDs, Explorer settings, or Win-Lite process are changed during tests.
+    struct RegistryFixture {
+        root: String,
+    }
+
+    impl RegistryFixture {
+        fn new() -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = format!(
+                r"Software\WinLiteAssociationTests\fixture-{}-{nonce}",
+                std::process::id()
+            );
+            assert!(!reg_key_exists(&root).unwrap());
+            let fixture = Self { root };
+            reg_set_sz(&fixture.root, Some("Fixture"), "Win-Lite test only").unwrap();
+            fixture
+        }
+
+        fn class_paths(&self, name: &str) -> (String, String, String) {
+            let root = format!(r"{}\{name}", self.root);
+            let shell = format!(r"{root}\shell");
+            let open = format!(r"{shell}\open");
+            (root, shell, open)
+        }
+
+        fn finish(self) {
+            let path = self.root.clone();
+            drop(self);
+            assert!(!reg_key_exists(&path).unwrap(), "test fixture remained");
+        }
+    }
+
+    impl Drop for RegistryFixture {
+        fn drop(&mut self) {
+            // Only the uniquely named fixture subtree is removed, even if a
+            // test assertion panics. Never delete the shared parent.
+            reg_delete_tree(&self.root);
+            if reg_key_exists(&self.root).unwrap_or(true) {
+                reg_delete_fallback(&self.root, false);
+            }
+        }
+    }
+
+    #[test]
+    fn native_uninstall_removes_all_five_broken_associations() {
+        let fixture = RegistryFixture::new();
+        let broken = r#""C:\WinLiteTestFixture\rust-explorer.exe" "%1""#;
+        let unrelated = r#""C:\WinLiteTestFixture\ThirdParty.exe" "%1""#;
+        for name in ["Folder", "Directory", "Drive"] {
+            let (root, shell, open) = fixture.class_paths(name);
+            let command = format!(r"{open}\command");
+            let other = format!(r"{shell}\ThirdPartyVerb\command");
+            reg_set_sz(&command, None, broken).unwrap();
+            reg_set_sz(&other, None, unrelated).unwrap();
+            reg_set_sz(&shell, Some("UnrelatedSetting"), "keep").unwrap();
+            if name == "Folder" {
+                reg_set_sz(&command, Some("DelegateExecute"), "").unwrap();
+            } else {
+                reg_set_sz(&shell, None, "open").unwrap();
+                assert_eq!(reg_read_sz(&shell, None).unwrap().as_deref(), Some("open"));
+            }
+            assert!(reg_key_exists(&open).unwrap());
+            assert_eq!(
+                reg_read_sz(&command, None).unwrap().as_deref(),
+                Some(broken)
+            );
+
+            cleanup_open_assoc(&root, &shell, &open).unwrap();
+
+            assert!(!reg_key_exists(&open).unwrap(), "{name} open tree remained");
+            assert_eq!(
+                reg_read_sz(&shell, None).unwrap(),
+                None,
+                "{name} default remained"
+            );
+            assert_eq!(
+                reg_read_sz(&other, None).unwrap().as_deref(),
+                Some(unrelated)
+            );
+            assert_eq!(
+                reg_read_sz(&shell, Some("UnrelatedSetting"))
+                    .unwrap()
+                    .as_deref(),
+                Some("keep")
+            );
+        }
+
+        // Preserve a complete unrelated Open registration as well as sibling
+        // verbs, and do not restore an older association backup over it.
+        let (root, shell, open) = fixture.class_paths("CurrentThirdParty");
+        let command = format!(r"{open}\command");
+        reg_set_sz(&shell, None, "open").unwrap();
+        reg_set_sz(&command, None, unrelated).unwrap();
+        cleanup_open_assoc(&root, &shell, &open).unwrap();
+        assert!(reg_key_exists(&open).unwrap());
+        assert_eq!(reg_read_sz(&shell, None).unwrap().as_deref(), Some("open"));
+        assert_eq!(
+            reg_read_sz(&command, None).unwrap().as_deref(),
+            Some(unrelated)
+        );
+        assert!(!should_restore_explorer_backup(&shell, &open).unwrap());
+        fixture.finish();
+    }
+
+    #[test]
+    fn native_post_backup_cleanup_removes_dangling_open_default() {
+        let fixture = RegistryFixture::new();
+        let (root, shell, open) = fixture.class_paths("Directory");
+        let command = format!(r"{open}\command");
+        // The old post-import cleanup would only examine a Win-Lite command,
+        // not an orphaned default that a previously accepted backup imprints.
+        reg_set_sz(&shell, None, "open").unwrap();
+        reg_set_sz(
+            &command,
+            None,
+            r#""C:\WinLiteTestFixture\rust-explorer.exe" "%1""#,
+        )
+        .unwrap();
+        cleanup_open_assoc(&root, &shell, &open).unwrap();
+        assert!(!reg_key_exists(&open).unwrap());
+        assert!(should_restore_explorer_backup(&shell, &open).unwrap());
+
+        struct TempBackup(PathBuf);
+        impl Drop for TempBackup {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let path = std::env::temp_dir().join(format!(
+            "win-lite-association-test-{}.reg",
+            fixture.root.rsplit('\\').next().unwrap()
+        ));
+        assert!(!path.exists());
+        let text = format!(
+            "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_CURRENT_USER\\{shell}]\r\n@=\"open\"\r\n\"FromBackup\"=\"keep\"\r\n"
+        );
+        let bytes = [0xFEFFu16]
+            .into_iter()
+            .chain(text.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let backup = TempBackup(path);
+        file.write_all(&bytes).unwrap();
+        drop(file);
+        restore_hkcu_backup_if_clean(&backup.0);
+        assert_eq!(reg_read_sz(&shell, None).unwrap().as_deref(), Some("open"));
+        assert!(!reg_key_exists(&open).unwrap());
+        assert!(
+            !reg_read_sz(&command, None)
+                .unwrap()
+                .as_deref()
+                .is_some_and(crate::reg_safety::is_winlite_explorer_command),
+            "old post-import command-only predicate would unexpectedly have cleaned this state"
+        );
+
+        cleanup_open_assoc(&root, &shell, &open).unwrap();
+
+        assert_eq!(reg_read_sz(&shell, None).unwrap(), None);
+        assert!(!reg_key_exists(&open).unwrap());
+        assert_eq!(
+            reg_read_sz(&shell, Some("FromBackup")).unwrap().as_deref(),
+            Some("keep")
+        );
+        // Running the same final cleanup again must be harmless.
+        cleanup_open_assoc(&root, &shell, &open).unwrap();
+        assert_eq!(
+            reg_read_sz(&shell, Some("FromBackup")).unwrap().as_deref(),
+            Some("keep")
+        );
+        fixture.finish();
+    }
+
+    #[test]
+    fn native_reg_exe_fallback_deletes_only_the_requested_value_or_tree() {
+        let fixture = RegistryFixture::new();
+        let (_, shell, open) = fixture.class_paths("Drive");
+        let command = format!(r"{open}\command");
+        let sibling = format!(r"{shell}\OtherVerb\command");
+        reg_set_sz(&shell, None, "open").unwrap();
+        reg_set_sz(&shell, Some("UnrelatedSetting"), "keep").unwrap();
+        reg_set_sz(&command, None, "rust-explorer.exe").unwrap();
+        reg_set_sz(&sibling, None, "ThirdParty.exe").unwrap();
+
+        reg_delete_fallback(&shell, true);
+        assert_eq!(reg_read_sz(&shell, None).unwrap(), None);
+        assert!(reg_key_exists(&open).unwrap());
+        reg_delete_fallback(&open, false);
+        assert!(!reg_key_exists(&open).unwrap());
+        assert_eq!(
+            reg_read_sz(&sibling, None).unwrap().as_deref(),
+            Some("ThirdParty.exe")
+        );
+        assert_eq!(
+            reg_read_sz(&shell, Some("UnrelatedSetting"))
+                .unwrap()
+                .as_deref(),
+            Some("keep")
+        );
+        fixture.finish();
+    }
 }
