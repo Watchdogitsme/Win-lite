@@ -464,9 +464,11 @@ fn cleanup_open_assoc(root: &str, shell: &str, open: &str) -> Result<(), String>
     let command_executable_missing = command.as_deref().is_some_and(|cmd| {
         let exe = extract_cmd_executable(cmd);
         // Do not mistake PATH-resolved executables or environment variables for
-        // missing files.
+        // missing files, and never probe UNC network paths over SMB.
         !exe.is_empty()
             && Path::new(exe).is_absolute()
+            && !exe.starts_with(r"\\")
+            && !exe.starts_with("//")
             && !exe.contains('%')
             && !Path::new(exe).exists()
     });
