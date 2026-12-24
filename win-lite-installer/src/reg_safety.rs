@@ -57,6 +57,44 @@ pub fn reg_file_is_poisoned(bytes: &[u8]) -> bool {
     false
 }
 
+/// Snapshot of one per-user shell open override (never HKLM).
+#[derive(Debug, Default)]
+pub struct OpenOverride<'a> {
+    pub default_verb: Option<&'a str>,
+    pub open_exists: bool,
+    pub command_exists: bool,
+    pub command: Option<&'a str>,
+    pub delegate: Option<&'a str>,
+    pub other_handler: bool,
+    pub command_executable_missing: bool,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct OpenCleanup {
+    pub remove_open: bool,
+    pub remove_default_verb: bool,
+}
+
+/// The cleanup is deliberately limited to Win-Lite's command and incomplete
+/// per-user open overrides. Other verbs and valid custom open handlers survive.
+pub fn open_cleanup(state: &OpenOverride<'_>) -> OpenCleanup {
+    let default_open = state
+        .default_verb
+        .is_some_and(|v| v.eq_ignore_ascii_case("open"));
+    let has_command = state.command.is_some_and(|v| !v.trim().is_empty());
+    let has_delegate = state.delegate.is_some_and(|v| !v.trim().is_empty());
+    let incomplete = state.open_exists
+        && !state.other_handler
+        && !has_delegate
+        && ((!has_command && (default_open || state.command_exists))
+            || (state.delegate == Some("") && state.command_executable_missing));
+    let remove_open = state.command.is_some_and(is_winlite_explorer_command) || incomplete;
+    OpenCleanup {
+        remove_open,
+        remove_default_verb: default_open && (remove_open || !state.open_exists),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -67,6 +105,142 @@ mod tests {
             out.extend_from_slice(&unit.to_le_bytes());
         }
         out
+    }
+
+    #[test]
+    fn cleans_orphaned_default_verb_even_when_open_key_is_gone() {
+        let state = OpenOverride {
+            default_verb: Some("OPEN"),
+            ..Default::default()
+        };
+        assert_eq!(
+            open_cleanup(&state),
+            OpenCleanup {
+                remove_open: false,
+                remove_default_verb: true,
+            }
+        );
+    }
+
+    #[test]
+    fn cleans_partially_removed_folder_open_tree() {
+        let state = OpenOverride {
+            open_exists: true,
+            command_exists: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            open_cleanup(&state),
+            OpenCleanup {
+                remove_open: true,
+                remove_default_verb: false,
+            }
+        );
+    }
+
+    #[test]
+    fn cleans_selected_open_tree_with_missing_command_key() {
+        let state = OpenOverride {
+            default_verb: Some("open"),
+            open_exists: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            open_cleanup(&state),
+            OpenCleanup {
+                remove_open: true,
+                remove_default_verb: true,
+            }
+        );
+    }
+
+    #[test]
+    fn leaves_unselected_metadata_only_open_key_alone() {
+        let state = OpenOverride {
+            open_exists: true,
+            ..Default::default()
+        };
+        assert_eq!(open_cleanup(&state), OpenCleanup::default());
+    }
+
+    #[test]
+    fn cleans_empty_delegate_with_missing_executable_and_default_verb() {
+        let state = OpenOverride {
+            default_verb: Some("open"),
+            open_exists: true,
+            command_exists: true,
+            command: Some(r#""C:\OldApp\missing.exe" "%1""#),
+            delegate: Some(""),
+            command_executable_missing: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            open_cleanup(&state),
+            OpenCleanup {
+                remove_open: true,
+                remove_default_verb: true,
+            }
+        );
+    }
+
+    #[test]
+    fn cleans_winlite_command_but_preserves_other_default_verb() {
+        let state = OpenOverride {
+            default_verb: Some("MyTool"),
+            open_exists: true,
+            command_exists: true,
+            command: Some(r#""C:\Apps\rust-explorer.exe" "%1""#),
+            ..Default::default()
+        };
+        assert_eq!(
+            open_cleanup(&state),
+            OpenCleanup {
+                remove_open: true,
+                remove_default_verb: false,
+            }
+        );
+    }
+
+    #[test]
+    fn preserves_valid_custom_command_even_with_empty_delegate() {
+        let state = OpenOverride {
+            default_verb: Some("open"),
+            open_exists: true,
+            command_exists: true,
+            command: Some(r#""C:\Apps\Other.exe" "%1""#),
+            delegate: Some(""),
+            ..Default::default()
+        };
+        assert_eq!(open_cleanup(&state), OpenCleanup::default());
+    }
+
+    #[test]
+    fn preserves_com_and_other_alternative_handlers() {
+        for state in [
+            OpenOverride {
+                default_verb: Some("open"),
+                open_exists: true,
+                command_exists: true,
+                delegate: Some("{11dbb47c-a525-400b-9e80-a54615a090c0}"),
+                ..Default::default()
+            },
+            OpenOverride {
+                default_verb: Some("open"),
+                open_exists: true,
+                other_handler: true,
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(open_cleanup(&state), OpenCleanup::default());
+        }
+    }
+
+    #[test]
+    fn no_cleanup_when_no_override_exists() {
+        assert_eq!(
+            open_cleanup(&OpenOverride::default()),
+            OpenCleanup::default()
+        );
     }
 
     #[test]
