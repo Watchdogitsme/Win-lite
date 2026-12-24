@@ -19,6 +19,7 @@ use quicksearch::config::{
     rename_app_folder, reorder_pins, save_app_folders, save_clipboard_pins, save_mru, save_pinned,
     taskbar_config_path, AppFolder, Config, RecentlyInstalledStore, StartMenuAlign, StartMenuEdge,
 };
+use quicksearch::hotkeys::{win_shortcut_action, ShortcutModifiers, WinShortcutAction};
 use quicksearch::model::{can_run_as_admin, is_secondary_app, EntryKind, IndexEntry, SearchResult};
 use quicksearch::palette::{
     parse_palette_mode, query_commands, query_settings, query_windows, win as palette_win,
@@ -50,7 +51,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, RegisterHotKey, ReleaseCapture, SendInput, SetCapture,
     TrackMouseEvent, UnregisterHotKey, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
     TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END,
-    VK_ESCAPE, VK_HOME, VK_LEFT, VK_LWIN, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN,
+    VK_ESCAPE, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN,
     VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
@@ -843,20 +844,35 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                 } else {
                     WIN_COMBO_USED.store(true, Ordering::SeqCst);
                     let hwnd_raw = MAIN_HWND_RAW.load(Ordering::Relaxed);
-                    if kb.vkCode == b'S' as u32 && HOOK_WIN_S.load(Ordering::Relaxed) && hwnd_raw != 0 {
-                        inject_dummy_mask_key();
-                        let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_APP_SHOW, WPARAM(0), LPARAM(0));
-                        return LRESULT(1);
-                    }
-                    if kb.vkCode == b'E' as u32 && HOOK_WIN_E.load(Ordering::Relaxed) && hwnd_raw != 0 {
-                        inject_dummy_mask_key();
-                        let _ = PostMessageW(
-                            HWND(hwnd_raw as *mut _),
-                            WM_APP_OPEN_EXPLORER,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                        return LRESULT(1);
+                    if hwnd_raw != 0 && (kb.vkCode == b'S' as u32 || kb.vkCode == b'E' as u32) {
+                        // The current event is S or E; modifier key-downs have
+                        // already passed through the hook. Use their high-bit
+                        // asynchronous state, not the current event's key state.
+                        let modifiers = ShortcutModifiers {
+                            shift: (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0,
+                            ctrl: (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0,
+                            alt: (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0,
+                        };
+                        let message = match win_shortcut_action(
+                            kb.vkCode,
+                            modifiers,
+                            HOOK_WIN_S.load(Ordering::Relaxed),
+                            HOOK_WIN_E.load(Ordering::Relaxed),
+                        ) {
+                            Some(WinShortcutAction::ShowSearch) => Some(WM_APP_SHOW),
+                            Some(WinShortcutAction::OpenExplorer) => Some(WM_APP_OPEN_EXPLORER),
+                            None => None,
+                        };
+                        if let Some(message) = message {
+                            inject_dummy_mask_key();
+                            let _ = PostMessageW(
+                                HWND(hwnd_raw as *mut _),
+                                message,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                            return LRESULT(1);
+                        }
                     }
                 }
             }
