@@ -1,22 +1,22 @@
 {
-  "version": "0.4.5",
+  "version": "0.4.6",
   "description": "Lightweight native Rust replacements for Windows 10/11 Start Menu, Search, File Explorer, and Taskbar.",
   "homepage": "https://github.com/Watchdogitsme/Win-lite",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/Watchdogitsme/Win-lite/releases/download/v0.4.5/WinLite-v0.4.5-win64-portable.zip",
-      "hash": "28913f7cb6dbff4eb260761b7c44113e5148f5e3ac10b852014b230607c8d008",
+      "url": "https://github.com/Watchdogitsme/Win-lite/releases/download/v0.4.6/WinLite-v0.4.6-win64-portable.zip",
+      "hash": "6fbe35d222050d650fc194cda80611c67acff81514813dcd173f7af195bf81c0",
       "extract_dir": "win-lite"
     },
     "32bit": {
-      "url": "https://github.com/Watchdogitsme/Win-lite/releases/download/v0.4.5/WinLite-v0.4.5-win32-portable.zip",
-      "hash": "a762824febf8a49ef764e1e0f487512211122cf7f1d5d0b8831bdb965ec7569b",
+      "url": "https://github.com/Watchdogitsme/Win-lite/releases/download/v0.4.6/WinLite-v0.4.6-win32-portable.zip",
+      "hash": "0aa6ce5df29b78ec7b786b3e792e998429bcd4d2839c8a0af787ce1523fb2e2c",
       "extract_dir": "win-lite"
     },
     "arm64": {
-      "url": "https://github.com/Watchdogitsme/Win-lite/releases/download/v0.4.5/WinLite-v0.4.5-arm64-portable.zip",
-      "hash": "0d6ec3fe67df731fbd8a2e6c84c6c9ba92277e0cdaf934848319dfe98b3367c2",
+      "url": "https://github.com/Watchdogitsme/Win-lite/releases/download/v0.4.6/WinLite-v0.4.6-arm64-portable.zip",
+      "hash": "75385c1bbee14770e9493c9363f3429185575b999f5acea341afdaa1488d430e",
       "extract_dir": "win-lite"
     }
   },
