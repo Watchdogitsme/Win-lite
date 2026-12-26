@@ -13,7 +13,7 @@ use win_lite_core::theme::{
     CustomThemeConfig, ThemePreset,
 };
 
-pub const SUITE_VERSION: &str = "0.4.4";
+pub const SUITE_VERSION: &str = "0.4.6";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/Watchdogitsme/Win-lite/releases/latest";
 
 /// Strict relative-path allowlist under `%LOCALAPPDATA%` for suite backup/restore.

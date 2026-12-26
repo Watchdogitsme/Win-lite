@@ -317,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "win-lite-installer"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "crc32fast",
  "miniz_oxide",

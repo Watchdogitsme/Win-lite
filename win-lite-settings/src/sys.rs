@@ -5,7 +5,7 @@ use std::mem::{size_of, zeroed};
 use std::path::{Path, PathBuf};
 use win_lite_core::guardian::{snapshot_processes, terminate_pid};
 use win_lite_core::win_util::to_wide;
-use win_lite_settings::state::RELEASES_PAGE_URL;
+use win_lite_settings::state::{RELEASES_PAGE_URL, SUITE_VERSION};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
 use windows::Win32::Networking::WinHttp::{
@@ -493,7 +493,7 @@ fn fetch_latest_release_blocking() -> UpdateCheckResult {
         error: Some(msg),
     };
 
-    let ua = to_wide("Win-Lite-Settings/0.4.4");
+    let ua = to_wide(&format!("Win-Lite-Settings/{SUITE_VERSION}"));
     let host = to_wide("api.github.com");
     let verb = to_wide("GET");
     let path = to_wide("/repos/Watchdogitsme/Win-lite/releases/latest");
