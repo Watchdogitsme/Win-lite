@@ -689,7 +689,17 @@ fn promoted_tray_count_for_layout(g: &BarState) -> usize {
 }
 
 fn recompute_items_and_layout(g: &mut BarState) {
-    g.items = merge_pins_and_windows(&g.pins, &g.windows);
+    let mut items = merge_pins_and_windows(&g.pins, &g.windows);
+    // Window enumeration follows z-order, so keep unpinned apps in their previous slots.
+    // New apps go to the end (the sort is stable).
+    let pin_count = g.pins.len();
+    items[pin_count..].sort_by_key(|it| {
+        g.items
+            .iter()
+            .position(|old| old.key == it.key)
+            .unwrap_or(usize::MAX)
+    });
+    g.items = items;
     let w = (g.bar_rect.right - g.bar_rect.left).max(1) as f32;
     let h = (g.bar_rect.bottom - g.bar_rect.top).max(1) as f32;
     let promoted_count = promoted_tray_count_for_layout(g);
@@ -2532,7 +2542,6 @@ fn paint_bar() {
         media,
         radio,
         cfg,
-        pin_count,
         drag_pin,
         drag_moved,
         drag_cursor_x,
@@ -2559,7 +2568,6 @@ fn paint_bar() {
             g.media.clone(),
             g.radio.clone(),
             g.cfg.clone(),
-            g.pins.len(),
             g.drag_pin_idx,
             g.drag_moved,
             g.drag_cursor_x,
@@ -2618,14 +2626,14 @@ fn paint_bar() {
         }
 
         // 3. Pinned + running app icons (with animated drag-to-reorder offsets)
-        let effective_pin_count = pin_count.min(layout.app_rects.len());
+        let app_count = layout.app_rects.len();
         let drag_offsets = if drag_moved {
             if let (Some(src), Some(dst)) = (drag_pin, drag_preview) {
                 let slot_step = (40.0 * s).round() + (4.0 * s).round();
                 Some(compute_drag_visual_offsets(
-                    effective_pin_count,
+                    app_count,
                     src,
-                    dst.min(effective_pin_count.saturating_sub(1)),
+                    dst.min(app_count.saturating_sub(1)),
                     slot_step,
                 ))
             } else {
@@ -4475,8 +4483,8 @@ unsafe extern "system" fn bar_wnd_proc(
                 prev_cursor_x,
                 prev_drag_moved,
                 prev_preview,
-                pin_rects,
-                pin_count,
+                group_rects,
+                group_start,
             ) = {
                 let mut g = bar_lock().lock();
                 let nt = !g.tracking_mouse;
@@ -4489,11 +4497,17 @@ unsafe extern "system" fn bar_wnd_proc(
                     g.hover = Some(hit);
                 }
                 let p_count = g.pins.len();
+                // Pinned and unpinned icons each reorder within their own group.
+                let (group_start, group_end) = match g.drag_pin_idx {
+                    Some(src) if src >= p_count => (p_count, g.layout.app_rects.len()),
+                    _ => (0, p_count),
+                };
                 let rects = g
                     .layout
                     .app_rects
                     .iter()
-                    .take(p_count)
+                    .take(group_end)
+                    .skip(group_start)
                     .copied()
                     .collect::<Vec<_>>();
                 (
@@ -4506,7 +4520,7 @@ unsafe extern "system" fn bar_wnd_proc(
                     g.drag_moved,
                     g.drag_preview_idx,
                     rects,
-                    p_count,
+                    group_start,
                 )
             };
             if need_track {
@@ -4521,10 +4535,10 @@ unsafe extern "system" fn bar_wnd_proc(
 
             let mut drag_dirty = false;
             if drag_pin.is_some() {
-                if (x - start_x).abs() > 8.0 && pin_count > 1 {
-                    let drop_idx = compute_pin_drop_index(x, &pin_rects);
+                if (x - start_x).abs() > 8.0 && group_rects.len() > 1 {
+                    let drop_idx = compute_pin_drop_index(x, &group_rects);
                     let mut g = bar_lock().lock();
-                    let next_preview = Some(drop_idx.min(g.pins.len().saturating_sub(1)));
+                    let next_preview = Some(group_start + drop_idx);
                     g.drag_moved = true;
                     g.drag_cursor_x = x;
                     g.drag_preview_idx = next_preview;
@@ -4628,7 +4642,7 @@ unsafe extern "system" fn bar_wnd_proc(
                 let mut sd = false;
                 let mut te = None;
                 match h {
-                    BarHitTarget::AppItem(idx) if idx < g.pins.len() => {
+                    BarHitTarget::AppItem(idx) => {
                         g.drag_pin_idx = Some(idx);
                         g.drag_start_x = x;
                         g.drag_cursor_x = x;
@@ -4890,6 +4904,14 @@ unsafe extern "system" fn bar_wnd_proc(
                             g.pins.insert(dst, pin);
                             recompute_items_and_layout(&mut g);
                             saved_pins = Some(g.pins.clone());
+                        } else if src >= g.pins.len()
+                            && dst >= g.pins.len()
+                            && src < g.items.len()
+                            && dst < g.items.len()
+                            && src != dst
+                        {
+                            let item = g.items.remove(src);
+                            g.items.insert(dst, item);
                         }
                     }
                 }
@@ -4917,7 +4939,7 @@ unsafe extern "system" fn bar_wnd_proc(
                 update_secondary_bars_windows(&pins, &items, &cfg);
             }
             if was_drag_moved {
-                invalidate_hwnd(hwnd);
+                refresh_windows_and_repaint(hwnd);
                 return LRESULT(0);
             }
 
