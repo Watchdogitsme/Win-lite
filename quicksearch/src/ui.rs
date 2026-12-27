@@ -19,6 +19,7 @@ use quicksearch::config::{
     rename_app_folder, reorder_pins, save_app_folders, save_clipboard_pins, save_mru, save_pinned,
     taskbar_config_path, AppFolder, Config, RecentlyInstalledStore, StartMenuAlign, StartMenuEdge,
 };
+use quicksearch::debounce::SearchDebounce;
 use quicksearch::hotkeys::{win_shortcut_action, ShortcutModifiers, WinShortcutAction};
 use quicksearch::model::{can_run_as_admin, is_secondary_app, EntryKind, IndexEntry, SearchResult};
 use quicksearch::palette::{
@@ -93,6 +94,7 @@ const WM_APP_CACHE_DELTA: u32 = WM_APP + 7;
 const WM_APP_REINDEX_REQUEST: u32 = WM_APP + 8;
 const WM_APP_HIDE: u32 = WM_APP + 10;
 const WM_APP_SHOW_SPOTLIGHT: u32 = WM_APP + 11;
+const WM_APP_SEARCH_READY: u32 = WM_APP + 12;
 pub const COPYDATA_SHOW_DIR: usize = 0x5153_0001;
 pub const COPYDATA_SHOW_SPOTLIGHT: usize = 0x5153_0002;
 
@@ -100,6 +102,7 @@ const HOTKEY_ID: i32 = 1;
 const TRAY_UID: u32 = 100;
 const TIMER_INIT_GUARD: usize = 1;
 const TIMER_GUARDIAN: usize = 2;
+const TIMER_SEARCH: usize = 3;
 
 const MENU_START: usize = 1000;
 const MENU_OPEN: usize = 1001;
@@ -319,6 +322,8 @@ struct AppState {
     scope_dir: Option<String>,
     cursor_chars: usize,
     results: Vec<SearchResult>,
+    search_debounce: SearchDebounce,
+    pending_search_action: Option<PendingSearchAction>,
     selected_idx: usize,
     start_scroll: i32,
     start_scroll_accum: f32,
@@ -416,6 +421,21 @@ impl AppState {
 }
 
 static APP_STATE: Mutex<Option<AppState>> = Mutex::new(None);
+
+#[derive(Clone, Copy)]
+enum PendingSearchAction {
+    Launch { ctrl: bool, shift: bool },
+    Copy,
+}
+
+struct SearchCompletion {
+    generation: u64,
+    results: Vec<SearchResult>,
+    indexed_count: usize,
+}
+
+// There is at most one worker in flight; no raw pointers in window messages.
+static SEARCH_COMPLETION: Mutex<Option<SearchCompletion>> = Mutex::new(None);
 
 pub fn run_gui(
     config: Config,
@@ -553,6 +573,8 @@ pub fn run_gui(
                 scope_dir: initial_scope,
                 cursor_chars: 0,
                 results: Vec::new(),
+                search_debounce: SearchDebounce::default(),
+                pending_search_action: None,
                 selected_idx: 0,
                 start_scroll: 0,
                 start_scroll_accum: 0.0,
@@ -993,22 +1015,15 @@ fn pxf(logical: f32, scale: f32) -> f32 {
     (logical * scale).round()
 }
 
-fn refresh_search_results(state: &mut AppState) {
-    let mut results = match parse_palette_mode(&state.query) {
-        Some(PaletteMode::Commands(cmd)) => query_commands(cmd, 8),
-        Some(PaletteMode::Windows(wq)) => query_windows(&state.open_windows, wq, 16),
-        Some(PaletteMode::Settings(sq)) => query_settings(sq, 16),
-        Some(PaletteMode::Clipboard(cq)) => state.clipboard.query(cq, 16),
-        Some(PaletteMode::Calc(_)) | None => {
-            let idx = state.index.lock();
-            idx.query_scoped(
-                &state.query,
-                32,
-                state.config.enable_web_fallback && state.scope_dir.is_none(),
-                state.scope_dir.as_deref(),
-            )
-        }
-    };
+fn cancel_pending_search(state: &mut AppState) {
+    state.search_debounce.cancel();
+    state.pending_search_action = None;
+    unsafe {
+        let _ = KillTimer(state.hwnd(), TIMER_SEARCH);
+    }
+}
+
+fn apply_search_results(state: &mut AppState, mut results: Vec<SearchResult>) {
     if state.search_filter != SearchFilter::All {
         results.retain(|r| state.search_filter.matches(r.entry.kind));
     }
@@ -1017,6 +1032,94 @@ fn refresh_search_results(state: &mut AppState) {
     if state.selected_idx >= state.results.len() {
         state.selected_idx = 0;
     }
+}
+
+fn refresh_search_results(state: &mut AppState) {
+    if state.mode == PanelMode::Spotlight && state.query.trim().is_empty() {
+        cancel_pending_search(state);
+        state.results.clear();
+        return;
+    }
+    let immediate = match parse_palette_mode(&state.query) {
+        Some(PaletteMode::Commands(cmd)) => Some(query_commands(cmd, 8)),
+        Some(PaletteMode::Windows(wq)) => Some(query_windows(&state.open_windows, wq, 16)),
+        Some(PaletteMode::Settings(sq)) => Some(query_settings(sq, 16)),
+        Some(PaletteMode::Clipboard(cq)) => Some(state.clipboard.query(cq, 16)),
+        Some(PaletteMode::Calc(_)) | None => None,
+    };
+    if let Some(results) = immediate {
+        cancel_pending_search(state);
+        apply_search_results(state, results);
+        return;
+    }
+
+    state.pending_search_action = None;
+    state.results.clear();
+    state.hitboxes.clear(); // Never allow clicks on a result for the previous query.
+    let now = unsafe { GetTickCount64() };
+    state.search_debounce.request(now, state.config.search_debounce_ms.min(1000));
+    unsafe {
+        let _ = SetTimer(state.hwnd(), TIMER_SEARCH, 16, None);
+    }
+}
+
+fn flush_search_action(state: &mut AppState, action: PendingSearchAction) {
+    state.pending_search_action = Some(action);
+    state.search_debounce.flush(unsafe { GetTickCount64() });
+    unsafe {
+        let _ = SetTimer(state.hwnd(), TIMER_SEARCH, 16, None);
+    }
+}
+
+fn start_due_search(hwnd: HWND) {
+    let work = {
+        let mut guard = APP_STATE.lock();
+        let Some(state) = guard.as_mut() else {
+            return;
+        };
+        if !state.visible || !is_search_like(state.mode) {
+            cancel_pending_search(state);
+            return;
+        }
+        let generation = state.search_debounce.poll(unsafe { GetTickCount64() });
+        if !state.search_debounce.has_deadline() {
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_SEARCH);
+            }
+        }
+        generation.map(|generation| {
+            (
+                generation,
+                state.query.clone(),
+                state.scope_dir.clone(),
+                state.config.enable_web_fallback && state.scope_dir.is_none(),
+                Arc::clone(&state.index),
+            )
+        })
+    };
+    let Some((generation, query, scope, web, index)) = work else {
+        return;
+    };
+    let hwnd_raw = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let (results, indexed_count) = {
+            let idx = index.lock();
+            (idx.query_scoped(&query, 32, web, scope.as_deref()), idx.len())
+        };
+        *SEARCH_COMPLETION.lock() = Some(SearchCompletion {
+            generation,
+            results,
+            indexed_count,
+        });
+        unsafe {
+            let _ = PostMessageW(
+                HWND(hwnd_raw as *mut _),
+                WM_APP_SEARCH_READY,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    });
 }
 
 /// Refreshes `open_windows` via `EnumWindows` OUTSIDE `APP_STATE.lock()` when `@` window
@@ -1265,6 +1368,7 @@ fn show_panel_unlocked(mode: PanelMode, preserve_scope: bool, from_start: bool) 
         {
             return;
         }
+        cancel_pending_search(state);
         state.mode = mode;
         state.entered_search_from_start = from_start;
         state.search_filter = SearchFilter::All;
@@ -1352,6 +1456,7 @@ fn hide_panel_unlocked() {
         let had_cap = state.dragging_scrollbar
             || state.pin_dragging.is_some()
             || state.all_apps_dragging.is_some();
+        cancel_pending_search(state);
         state.visible = false;
         state.edit_pins = false;
         state.spotlight_anchor = None;
@@ -1727,6 +1832,10 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_TIMER => {
             let tid = wparam.0;
+            if tid == TIMER_SEARCH {
+                start_due_search(hwnd);
+                return LRESULT(0);
+            }
             if tid == TIMER_INIT_GUARD {
                 let _ = KillTimer(hwnd, TIMER_INIT_GUARD);
             }
@@ -1749,6 +1858,53 @@ unsafe extern "system" fn wnd_proc(
                     trigger_persist_and_guardian(freeze_search, freeze_start, persist, custom_exp);
                 }
             }
+            LRESULT(0)
+        }
+        WM_APP_SEARCH_READY => {
+            let completion = SEARCH_COMPLETION.lock().take();
+            let Some(completion) = completion else {
+                return LRESULT(0);
+            };
+            let (repaint, spotlight, action, entry) = {
+                let mut guard = APP_STATE.lock();
+                if let Some(state) = guard.as_mut() {
+                    state.indexed_count = completion.indexed_count;
+                    if state.search_debounce.complete(completion.generation)
+                        && state.visible
+                        && is_search_like(state.mode)
+                    {
+                        apply_search_results(state, completion.results);
+                        let action = state.pending_search_action.take();
+                        let entry = state.results.get(state.selected_idx).map(|r| r.entry.clone());
+                        (true, state.mode == PanelMode::Spotlight, action, entry)
+                    } else {
+                        (false, false, None, None)
+                    }
+                } else {
+                    (false, false, None, None)
+                }
+            };
+            if let (Some(action), Some(entry)) = (action, entry) {
+                match action {
+                    PendingSearchAction::Launch { ctrl, shift } => {
+                        if ctrl && shift && can_run_as_admin(&entry) {
+                            launch_entry_elevated_and_hide_unlocked(&entry);
+                        } else {
+                            launch_and_hide_unlocked(&entry, ctrl);
+                        }
+                    }
+                    PendingSearchAction::Copy => {
+                        copy_to_clipboard(hwnd, &entry.launch_target);
+                        hide_panel_unlocked();
+                    }
+                }
+            } else if repaint {
+                if spotlight {
+                    sync_spotlight_height_unlocked(hwnd);
+                }
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
+            }
+            start_due_search(hwnd);
             LRESULT(0)
         }
         WM_APP_ICON_READY => {
@@ -1940,12 +2096,16 @@ unsafe extern "system" fn wnd_proc(
             let (should_repaint, is_spotlight) = {
                 let mut guard = APP_STATE.lock();
                 if let Some(state) = guard.as_mut() {
-                    state.indexed_count = state.index.lock().len();
+                    if let Some(idx) = state.index.try_lock() {
+                        state.indexed_count = idx.len();
+                    }
                     if state.visible
                         && (state.mode == PanelMode::Search
                             || (state.mode == PanelMode::Spotlight && !state.query.trim().is_empty()))
                     {
-                        refresh_search_results(state);
+                        if !state.search_debounce.is_pending() {
+                            refresh_search_results(state);
+                        }
                         (true, state.mode == PanelMode::Spotlight)
                     } else {
                         (false, false)
@@ -2050,30 +2210,24 @@ unsafe extern "system" fn wnd_proc(
                                 state.query.replace_range(start..end, "");
                                 state.cursor_chars -= 1;
                                 state.selected_idx = 0;
-                                if state.mode == PanelMode::Spotlight && state.query.trim().is_empty() {
-                                    state.results.clear();
-                                } else {
-                                    refresh_search_results(state);
-                                }
+                                refresh_search_results(state);
                                 if state.mode == PanelMode::Search
                                     && state.query.is_empty()
                                     && state.entered_search_from_start
                                     && state.scope_dir.is_none()
                                 {
+                                    cancel_pending_search(state);
                                     state.mode = PanelMode::Start;
                                 }
                                 sync_spotlight = state.mode == PanelMode::Spotlight;
                                 needs_repaint = true;
                             } else if state.scope_dir.is_some() {
                                 state.scope_dir = None;
-                                if state.mode == PanelMode::Spotlight && state.query.trim().is_empty() {
-                                    state.results.clear();
-                                } else {
-                                    refresh_search_results(state);
-                                }
+                                refresh_search_results(state);
                                 sync_spotlight = state.mode == PanelMode::Spotlight;
                                 needs_repaint = true;
                             } else if state.mode == PanelMode::Search && state.entered_search_from_start {
+                                cancel_pending_search(state);
                                 state.mode = PanelMode::Start;
                                 needs_repaint = true;
                             }
@@ -2090,11 +2244,7 @@ unsafe extern "system" fn wnd_proc(
                             state.query.replace_range(word_start..end, "");
                             state.cursor_chars = state.query[..word_start].chars().count();
                             state.selected_idx = 0;
-                            if state.mode == PanelMode::Spotlight && state.query.trim().is_empty() {
-                                state.results.clear();
-                            } else {
-                                refresh_search_results(state);
-                            }
+                            refresh_search_results(state);
                             sync_spotlight = state.mode == PanelMode::Spotlight;
                             needs_repaint = true;
                         }
@@ -2112,11 +2262,7 @@ unsafe extern "system" fn wnd_proc(
                                 state.query.insert(idx, ch);
                                 state.cursor_chars += 1;
                                 state.selected_idx = 0;
-                                if state.mode == PanelMode::Spotlight && state.query.trim().is_empty() {
-                                    state.results.clear();
-                                } else {
-                                    refresh_search_results(state);
-                                }
+                                refresh_search_results(state);
                                 sync_spotlight = state.mode == PanelMode::Spotlight;
                                 needs_repaint = true;
                             }
@@ -2198,7 +2344,12 @@ unsafe extern "system" fn wnd_proc(
                         }
                         x if x == VK_RETURN.0 => {
                             if is_search_like(state.mode) {
-                                if let Some(entry) =
+                                if state.search_debounce.is_pending() {
+                                    flush_search_action(state, PendingSearchAction::Launch {
+                                        ctrl: is_ctrl,
+                                        shift: is_shift,
+                                    });
+                                } else if let Some(entry) =
                                     state.results.get(state.selected_idx).map(|r| r.entry.clone())
                                 {
                                     launch_elevated =
@@ -2209,10 +2360,14 @@ unsafe extern "system" fn wnd_proc(
                         }
                         x if x == VK_TAB.0 => {
                             if is_search_like(state.mode) {
-                                copy_target = state
-                                    .results
-                                    .get(state.selected_idx)
-                                    .map(|r| r.entry.launch_target.clone());
+                                if state.search_debounce.is_pending() {
+                                    flush_search_action(state, PendingSearchAction::Copy);
+                                } else {
+                                    copy_target = state
+                                        .results
+                                        .get(state.selected_idx)
+                                        .map(|r| r.entry.launch_target.clone());
+                                }
                             }
                         }
                         x if state.mode == PanelMode::Start
@@ -2309,11 +2464,7 @@ unsafe extern "system" fn wnd_proc(
                                 let end = char_to_byte_idx(&state.query, state.cursor_chars + 1);
                                 state.query.replace_range(start..end, "");
                                 state.selected_idx = 0;
-                                if state.mode == PanelMode::Spotlight && state.query.trim().is_empty() {
-                                    state.results.clear();
-                                } else {
-                                    refresh_search_results(state);
-                                }
+                                refresh_search_results(state);
                                 sync_spotlight = state.mode == PanelMode::Spotlight;
                                 should_repaint = true;
                             }
@@ -2322,12 +2473,8 @@ unsafe extern "system" fn wnd_proc(
                             state.query.clear();
                             state.cursor_chars = 0;
                             state.selected_idx = 0;
-                            if state.mode == PanelMode::Spotlight {
-                                state.results.clear();
-                                sync_spotlight = true;
-                            } else {
-                                refresh_search_results(state);
-                            }
+                            refresh_search_results(state);
+                            sync_spotlight = state.mode == PanelMode::Spotlight;
                             should_repaint = true;
                         }
                         x if is_ctrl && x == b'V' as u16 => {
@@ -2348,11 +2495,7 @@ unsafe extern "system" fn wnd_proc(
                                     state.query.insert_str(idx, &clean);
                                     state.cursor_chars += clean.chars().count();
                                     state.selected_idx = 0;
-                                    if state.mode == PanelMode::Spotlight && state.query.trim().is_empty() {
-                                        state.results.clear();
-                                    } else {
-                                        refresh_search_results(state);
-                                    }
+                                    refresh_search_results(state);
                                     sync_spotlight = state.mode == PanelMode::Spotlight;
                                     should_repaint = true;
                                 }
@@ -2741,11 +2884,7 @@ unsafe extern "system" fn wnd_proc(
                             HitAction::ClearScope => {
                                 state.scope_dir = None;
                                 state.selected_idx = 0;
-                                if state.mode == PanelMode::Spotlight && state.query.trim().is_empty() {
-                                    state.results.clear();
-                                } else {
-                                    refresh_search_results(state);
-                                }
+                                refresh_search_results(state);
                                 sync_spotlight = state.mode == PanelMode::Spotlight;
                                 should_repaint = true;
                             }
@@ -3557,6 +3696,7 @@ unsafe extern "system" fn wnd_proc(
             STOP_BG_WORKERS.store(true, Ordering::SeqCst);
             let _ = KillTimer(hwnd, TIMER_INIT_GUARD);
             let _ = KillTimer(hwnd, TIMER_GUARDIAN);
+            let _ = KillTimer(hwnd, TIMER_SEARCH);
             let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
             clip_win::unregister_clipboard_listener(hwnd);
             guardian::resume_all();
@@ -3896,6 +4036,7 @@ struct PaintSnapshot {
     scope_dir: Option<String>,
     cursor_chars: usize,
     results: Vec<SearchResult>,
+    search_pending: bool,
     selected_idx: usize,
     pinned_apps: Vec<IndexEntry>,
     recently_installed: Vec<IndexEntry>,
@@ -3957,6 +4098,7 @@ unsafe fn paint_panel_d2d(hwnd: HWND) {
             scope_dir: state.scope_dir.clone(),
             cursor_chars: state.cursor_chars,
             results: state.results.clone(),
+            search_pending: state.search_debounce.is_pending(),
             selected_idx: state.selected_idx,
             pinned_apps,
             recently_installed,
@@ -4272,7 +4414,7 @@ unsafe fn paint_panel_d2d(hwnd: HWND) {
             if expanded {
                 if snap.results.is_empty() {
                     r.draw_text(
-                        "No matches found",
+                        if snap.search_pending { "Searching…" } else { "No matches found" },
                         RectF::new(pad_x + pxf(4.0, scale), bar_h + pxf(10.0, scale), width - pad_x * 2.0, pxf(32.0, scale)),
                         pxf(13.5, scale),
                         FontKind::Regular,
@@ -5809,7 +5951,7 @@ unsafe fn paint_panel_d2d(hwnd: HWND) {
 
                 if snap.results.is_empty() {
                     r.draw_text(
-                        "No matches found.",
+                        if snap.search_pending { "Searching…" } else { "No matches found." },
                         RectF::new(pad + pxf(4.0, scale), panes_top + pxf(20.0, scale), width - pad * 2.0, pxf(28.0, scale)),
                         pxf(13.0, scale),
                         FontKind::Regular,

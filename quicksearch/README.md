@@ -29,3 +29,5 @@ powershell -ExecutionPolicy Bypass -File .\quicksearch\scripts\integrate_windows
 
 ## Configuration
 Edit `%LocalAppData%\quicksearch\config.toml` (auto-created on first run) to customize `hotkey`, `search_roots`, `ignore_dirs`, `max_depth`, `max_files`, `max_results`, `file_explorer`, and `intercept_win_s` (opt-in `Win+S` hook, `false` by default).
+
+Indexed searches wait for `search_debounce_ms` (default `180`) of typing inactivity, then rank results on a background worker. Set it to `0` to disable the delay (search remains asynchronous); values above `1000` are capped.

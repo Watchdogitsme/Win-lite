@@ -45,6 +45,10 @@ fn default_max_results() -> usize {
     8
 }
 
+fn default_search_debounce_ms() -> u32 {
+    180
+}
+
 /// Runtime configuration stored at `%LocalAppData%\quicksearch\config.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -61,6 +65,8 @@ pub struct Config {
     pub max_files: usize,
     #[serde(default = "default_max_results")]
     pub max_results: usize,
+    #[serde(default = "default_search_debounce_ms")]
+    pub search_debounce_ms: u32,
     #[serde(default = "default_true")]
     pub enable_web_fallback: bool,
     #[serde(default)]
@@ -90,6 +96,7 @@ impl Default for Config {
             max_depth: default_max_depth(),
             max_files: default_max_files(),
             max_results: default_max_results(),
+            search_debounce_ms: default_search_debounce_ms(),
             enable_web_fallback: true,
             file_explorer: String::new(),
             intercept_win_key: true,
@@ -851,6 +858,14 @@ pub fn compute_start_menu_anchor(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn search_debounce_defaults_and_can_be_configured() {
+        assert_eq!(Config::default().search_debounce_ms, 180);
+        assert_eq!(toml::from_str::<Config>("").unwrap().search_debounce_ms, 180);
+        assert_eq!(toml::from_str::<Config>("search_debounce_ms = 0").unwrap().search_debounce_ms, 0);
+        assert_eq!(toml::from_str::<Config>("search_debounce_ms = 200").unwrap().search_debounce_ms, 200);
+    }
+
     use super::*;
 
     #[test]
