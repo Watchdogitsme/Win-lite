@@ -737,6 +737,20 @@ pub fn enumerate_taskbar_windows(
     own_pid: u32,
     flashing: &HashSet<isize>,
 ) -> Vec<WindowEntry> {
+    scan_taskbar_windows(own_pid, flashing).0
+}
+
+/// Like `enumerate_taskbar_windows`, but returns `None` when `EnumWindows` fails, so callers can
+/// keep their previous state instead of committing an incomplete scan.
+pub fn try_enumerate_taskbar_windows(
+    own_pid: u32,
+    flashing: &HashSet<isize>,
+) -> Option<Vec<WindowEntry>> {
+    let (entries, complete) = scan_taskbar_windows(own_pid, flashing);
+    complete.then_some(entries)
+}
+
+fn scan_taskbar_windows(own_pid: u32, flashing: &HashSet<isize>) -> (Vec<WindowEntry>, bool) {
     let fg = unsafe { GetForegroundWindow().0 as isize };
     let mut ctx = EnumCtx {
         own_pid,
@@ -748,10 +762,9 @@ pub fn enumerate_taskbar_windows(
         current_desktop_id: None,
         entries: Vec::new(),
     };
-    unsafe {
-        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut _ as isize));
-    }
-    ctx.entries
+    let complete =
+        unsafe { EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut _ as isize)) }.is_ok();
+    (ctx.entries, complete)
 }
 
 pub fn enumerate_all_desktop_windows(

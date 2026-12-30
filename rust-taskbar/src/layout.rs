@@ -376,6 +376,26 @@ pub fn compute_pin_drop_index(cursor_x: f32, pin_rects: &[RectF]) -> usize {
     pin_rects.len().saturating_sub(1)
 }
 
+/// Computes the drop slot for the icon at `src`, keeping pinned icons (`0..pin_count`) and unpinned
+/// icons in separate groups. Returns `None` when the group has nothing to reorder.
+pub fn compute_group_drop_index(
+    cursor_x: f32,
+    app_rects: &[RectF],
+    pin_count: usize,
+    src: usize,
+) -> Option<usize> {
+    let split = pin_count.min(app_rects.len());
+    let (start, end) = if src < split {
+        (0, split)
+    } else {
+        (split, app_rects.len())
+    };
+    if src >= end || end - start < 2 {
+        return None;
+    }
+    Some(start + compute_pin_drop_index(cursor_x, &app_rects[start..end]))
+}
+
 /// Returns per-pin X offsets while dragging `drag_src` over `drag_dst` so non-dragged pins slide
 /// aside smoothly (`-slot_step` or `+slot_step`, `0.0` for `drag_src` and unaffected pins).
 pub fn compute_drag_visual_offsets(
@@ -523,6 +543,21 @@ mod tests {
         for r in &narrow.app_rects {
             assert!(r.x + r.w <= n_chev.x);
         }
+    }
+
+    #[test]
+    fn group_drop_index_keeps_pinned_and_unpinned_apart() {
+        let rects: Vec<RectF> = (0..5)
+            .map(|i| RectF::new(i as f32 * 44.0, 0.0, 40.0, 40.0))
+            .collect();
+        // Two pins, three unpinned apps.
+        assert_eq!(compute_group_drop_index(500.0, &rects, 2, 0), Some(1));
+        assert_eq!(compute_group_drop_index(0.0, &rects, 2, 4), Some(2));
+        assert_eq!(compute_group_drop_index(500.0, &rects, 2, 2), Some(4));
+        // Nothing to reorder, or a stale source index.
+        assert_eq!(compute_group_drop_index(0.0, &rects, 4, 4), None);
+        assert_eq!(compute_group_drop_index(0.0, &rects, 2, 9), None);
+        assert_eq!(compute_group_drop_index(0.0, &[], 0, 0), None);
     }
 
     #[test]
