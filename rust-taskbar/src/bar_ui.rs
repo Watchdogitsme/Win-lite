@@ -31,7 +31,7 @@ use crate::win_util::{
 };
 use crate::window_tracker::{
     activate_or_toggle_window, clear_dirty_flag, clear_fullscreen_flag, clear_native_tray_flag,
-    close_window, enumerate_taskbar_windows, toggle_show_desktop, WinEventWatcher,
+    close_window, toggle_show_desktop, try_enumerate_taskbar_windows, WinEventWatcher,
 };
 use std::cell::Cell;
 use parking_lot::Mutex;
@@ -41,7 +41,7 @@ use rust_taskbar::config::{
     windows_user_pinned_dir, AppAlignment, Config, PinnedApp, TaskbarPosition, TrayMode, TrayPrefs,
 };
 use rust_taskbar::layout::{
-    compute_docked_rects, compute_drag_visual_offsets, compute_pin_drop_index, BarHitTarget,
+    compute_docked_rects, compute_drag_visual_offsets, compute_group_drop_index, BarHitTarget,
     BarLayout, LayoutOptions, RectF, RectI,
 };
 use rust_taskbar::model::{
@@ -689,7 +689,21 @@ fn promoted_tray_count_for_layout(g: &BarState) -> usize {
 }
 
 fn recompute_items_and_layout(g: &mut BarState) {
-    g.items = merge_pins_and_windows(&g.pins, &g.windows);
+    let drag_key = g
+        .drag_pin_idx
+        .and_then(|idx| g.items.get(idx))
+        .map(|it| it.key.clone());
+    let mut items = merge_pins_and_windows(&g.pins, &g.windows);
+    // Window enumeration follows z-order, so keep unpinned apps in their previous slots.
+    // New apps go to the end (the sort is stable).
+    let pin_count = g.pins.len();
+    items[pin_count..].sort_by_key(|it| {
+        g.items
+            .iter()
+            .position(|old| old.key == it.key)
+            .unwrap_or(usize::MAX)
+    });
+    g.items = items;
     let w = (g.bar_rect.right - g.bar_rect.left).max(1) as f32;
     let h = (g.bar_rect.bottom - g.bar_rect.top).max(1) as f32;
     let promoted_count = promoted_tray_count_for_layout(g);
@@ -711,6 +725,16 @@ fn recompute_items_and_layout(g: &mut BarState) {
             media_compact: !eff_media.active,
         },
     );
+    // Items may have shifted during a drag, so follow the dragged icon by key. If its app closed,
+    // both indices become `None` and the drop does nothing.
+    if g.drag_pin_idx.is_some() {
+        let src = drag_key.and_then(|key| g.items.iter().position(|it| it.key == key));
+        let dst = src.and_then(|src| {
+            compute_group_drop_index(g.drag_cursor_x, &g.layout.app_rects, g.pins.len(), src)
+        });
+        g.drag_pin_idx = src;
+        g.drag_preview_idx = dst;
+    }
 }
 
 fn collect_tray_icon_screen_rects(g: &BarState) -> Vec<(TrayAppEntry, RECT)> {
@@ -837,12 +861,15 @@ fn refresh_windows_and_repaint(hwnd: HWND) {
         let g = bar_lock().lock();
         (g.own_pid, g.flashing_hwnds.clone())
     };
-    let windows = enumerate_taskbar_windows(own_pid, &flashing);
+    let scan = try_enumerate_taskbar_windows(own_pid, &flashing);
     let (items_copy, pins_copy, cfg_copy, tray_opt, rects) = {
         let mut g = bar_lock().lock();
-        let active_hwnds: HashSet<isize> = windows.iter().map(|w| w.hwnd).collect();
-        g.flashing_hwnds.retain(|h| active_hwnds.contains(h));
-        g.windows = windows;
+        // Keep the previous windows and icon order when the scan failed.
+        if let Some(windows) = scan {
+            let active_hwnds: HashSet<isize> = windows.iter().map(|w| w.hwnd).collect();
+            g.flashing_hwnds.retain(|h| active_hwnds.contains(h));
+            g.windows = windows;
+        }
         recompute_items_and_layout(&mut g);
         (
             g.items.clone(),
@@ -1228,7 +1255,11 @@ fn sync_secondary_bars() {
             g.cfg.clone(),
             g.palette,
             g.pins.clone(),
-            g.windows.clone(),
+            // Taken from `items`, not `windows`, to keep the order shown on the primary bar.
+            g.items
+                .iter()
+                .flat_map(|it| it.windows.iter().cloned())
+                .collect::<Vec<WindowEntry>>(),
             g.appbar.take(),
         )
     };
@@ -2532,7 +2563,6 @@ fn paint_bar() {
         media,
         radio,
         cfg,
-        pin_count,
         drag_pin,
         drag_moved,
         drag_cursor_x,
@@ -2559,7 +2589,6 @@ fn paint_bar() {
             g.media.clone(),
             g.radio.clone(),
             g.cfg.clone(),
-            g.pins.len(),
             g.drag_pin_idx,
             g.drag_moved,
             g.drag_cursor_x,
@@ -2618,14 +2647,14 @@ fn paint_bar() {
         }
 
         // 3. Pinned + running app icons (with animated drag-to-reorder offsets)
-        let effective_pin_count = pin_count.min(layout.app_rects.len());
+        let app_count = layout.app_rects.len();
         let drag_offsets = if drag_moved {
             if let (Some(src), Some(dst)) = (drag_pin, drag_preview) {
                 let slot_step = (40.0 * s).round() + (4.0 * s).round();
                 Some(compute_drag_visual_offsets(
-                    effective_pin_count,
+                    app_count,
                     src,
-                    dst.min(effective_pin_count.saturating_sub(1)),
+                    dst.min(app_count.saturating_sub(1)),
                     slot_step,
                 ))
             } else {
@@ -4475,8 +4504,6 @@ unsafe extern "system" fn bar_wnd_proc(
                 prev_cursor_x,
                 prev_drag_moved,
                 prev_preview,
-                pin_rects,
-                pin_count,
             ) = {
                 let mut g = bar_lock().lock();
                 let nt = !g.tracking_mouse;
@@ -4488,14 +4515,6 @@ unsafe extern "system" fn bar_wnd_proc(
                 if hc {
                     g.hover = Some(hit);
                 }
-                let p_count = g.pins.len();
-                let rects = g
-                    .layout
-                    .app_rects
-                    .iter()
-                    .take(p_count)
-                    .copied()
-                    .collect::<Vec<_>>();
                 (
                     nt,
                     hc,
@@ -4505,8 +4524,6 @@ unsafe extern "system" fn bar_wnd_proc(
                     g.drag_cursor_x,
                     g.drag_moved,
                     g.drag_preview_idx,
-                    rects,
-                    p_count,
                 )
             };
             if need_track {
@@ -4521,10 +4538,16 @@ unsafe extern "system" fn bar_wnd_proc(
 
             let mut drag_dirty = false;
             if drag_pin.is_some() {
-                if (x - start_x).abs() > 8.0 && pin_count > 1 {
-                    let drop_idx = compute_pin_drop_index(x, &pin_rects);
+                let next_preview = if (x - start_x).abs() > 8.0 {
+                    let g = bar_lock().lock();
+                    g.drag_pin_idx.and_then(|src| {
+                        compute_group_drop_index(x, &g.layout.app_rects, g.pins.len(), src)
+                    })
+                } else {
+                    None
+                };
+                if next_preview.is_some() {
                     let mut g = bar_lock().lock();
-                    let next_preview = Some(drop_idx.min(g.pins.len().saturating_sub(1)));
                     g.drag_moved = true;
                     g.drag_cursor_x = x;
                     g.drag_preview_idx = next_preview;
@@ -4628,7 +4651,7 @@ unsafe extern "system" fn bar_wnd_proc(
                 let mut sd = false;
                 let mut te = None;
                 match h {
-                    BarHitTarget::AppItem(idx) if idx < g.pins.len() => {
+                    BarHitTarget::AppItem(idx) => {
                         g.drag_pin_idx = Some(idx);
                         g.drag_start_x = x;
                         g.drag_cursor_x = x;
@@ -4890,6 +4913,14 @@ unsafe extern "system" fn bar_wnd_proc(
                             g.pins.insert(dst, pin);
                             recompute_items_and_layout(&mut g);
                             saved_pins = Some(g.pins.clone());
+                        } else if src >= g.pins.len()
+                            && dst >= g.pins.len()
+                            && src < g.items.len()
+                            && dst < g.items.len()
+                            && src != dst
+                        {
+                            let item = g.items.remove(src);
+                            g.items.insert(dst, item);
                         }
                     }
                 }
@@ -4909,7 +4940,8 @@ unsafe extern "system" fn bar_wnd_proc(
                     g.windows.clone(),
                 )
             };
-            if drag_src.is_some() {
+            // Also needed when the dragged app closed mid-drag and there is no source left.
+            if drag_src.is_some() || was_drag_moved {
                 let _ = ReleaseCapture();
             }
             if let Some(pins) = pins_to_save {
@@ -4917,7 +4949,7 @@ unsafe extern "system" fn bar_wnd_proc(
                 update_secondary_bars_windows(&pins, &items, &cfg);
             }
             if was_drag_moved {
-                invalidate_hwnd(hwnd);
+                refresh_windows_and_repaint(hwnd);
                 return LRESULT(0);
             }
 
