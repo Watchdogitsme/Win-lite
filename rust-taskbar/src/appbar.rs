@@ -1,15 +1,17 @@
 use crate::win_util::to_wide;
 use rust_taskbar::config::TaskbarPosition;
-use rust_taskbar::layout::{compute_docked_rects, RectI};
+use rust_taskbar::layout::{compute_docked_rects, is_fullscreen_window, RectI};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTONULL,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::{
@@ -17,9 +19,11 @@ use windows::Win32::UI::Shell::{
     ABM_REMOVE, ABM_SETPOS, APPBARDATA, QUNS_APP, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, IsZoomed, ShowWindow, SystemParametersInfoW, SPIF_SENDCHANGE,
-    SPI_SETWORKAREA, SW_HIDE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    FindWindowExW, GetClassNameW, GetForegroundWindow, GetTopWindow, GetWindow, GetWindowLongW,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, ShowWindow,
+    SystemParametersInfoW, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, SPIF_SENDCHANGE, SPI_SETWORKAREA,
+    SW_HIDE, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_CAPTION, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_THICKFRAME,
 };
 
 static NATIVE_HIDDEN: AtomicBool = AtomicBool::new(false);
@@ -385,40 +389,153 @@ pub fn is_any_d3d_fullscreen() -> bool {
     )
 }
 
-/// Returns `true` when the foreground window covers the entire monitor (e.g. fullscreen game/video),
-/// ignoring desktop shell surfaces (`Progman`, `WorkerW`, native trays) and our own process.
-pub fn is_foreground_fullscreen_on_monitor(mon: RECT, own_pid: u32) -> bool {
-    unsafe {
-        let fg = GetForegroundWindow();
-        if fg.0.is_null() || !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
-            return false;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(fg, Some(&mut pid));
-        if pid == 0 || pid == own_pid {
-            return false;
-        }
-        let mut cls_buf = [0u16; 64];
-        let clen = GetClassNameW(fg, &mut cls_buf);
-        let cls = String::from_utf16_lossy(&cls_buf[..clen.max(0) as usize]);
-        if matches!(
-            cls.as_str(),
-            "Progman"
-                | "WorkerW"
-                | "Shell_TrayWnd"
-                | "System_TrayWnd"
-                | "Shell_SecondaryTrayWnd"
-        ) {
-            return false;
-        }
+fn is_shell_surface_class(hwnd: HWND) -> bool {
+    let mut cls_buf = [0u16; 64];
+    let clen = unsafe { GetClassNameW(hwnd, &mut cls_buf) };
+    let cls = String::from_utf16_lossy(&cls_buf[..clen.max(0) as usize]);
+    matches!(
+        cls.as_str(),
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "System_TrayWnd" | "Shell_SecondaryTrayWnd"
+    )
+}
 
-        // Only lower the bar on the monitor that actually hosts the foreground window.
-        let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+/// Returns `true` when `hwnd` is the desktop itself and spans `mon`.
+fn is_desktop_covering(hwnd: HWND, mon: RECT) -> bool {
+    let mut cls_buf = [0u16; 16];
+    let clen = unsafe { GetClassNameW(hwnd, &mut cls_buf) };
+    let cls = String::from_utf16_lossy(&cls_buf[..clen.max(0) as usize]);
+    if !matches!(cls.as_str(), "Progman" | "WorkerW") {
+        return false;
+    }
+    let mut rc = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rc) }.is_ok()
+        && rc.left <= mon.left
+        && rc.top <= mon.top
+        && rc.right >= mon.right
+        && rc.bottom >= mon.bottom
+}
+
+/// Returns `true` when `mon` is the monitor hosting (most of) `hwnd`.
+fn is_window_on_monitor(hwnd: HWND, mon: RECT) -> bool {
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
         let mut mi = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        if !GetMonitorInfoW(hmon, &mut mi).as_bool() || !rect_eq(mi.rcMonitor, mon) {
+        !hmon.is_invalid()
+            && GetMonitorInfoW(hmon, &mut mi).as_bool()
+            && rect_eq(mi.rcMonitor, mon)
+    }
+}
+
+fn window_covers_monitor(hwnd: HWND, mon: RECT) -> bool {
+    unsafe {
+        // Use DWM extended frame bounds to exclude Windows 11's invisible 7px shadow frame so
+        // ordinary maximized desktop windows never trigger false fullscreen hiding.
+        let mut rc = RECT::default();
+        let got_dwm = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rc as *mut _ as *mut c_void,
+            size_of::<RECT>() as u32,
+        )
+        .is_ok();
+        if !got_dwm && GetWindowRect(hwnd, &mut rc).is_err() {
+            return false;
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let has_frame = (style & WS_CAPTION.0) == WS_CAPTION.0 || (style & WS_THICKFRAME.0) != 0;
+        is_fullscreen_window(
+            RectI::new(rc.left, rc.top, rc.right, rc.bottom),
+            RectI::new(mon.left, mon.top, mon.right, mon.bottom),
+            IsZoomed(hwnd).as_bool(),
+            has_frame,
+        )
+    }
+}
+
+/// Returns `true` when the topmost app window on `mon` is fullscreen, looking past overlays and
+/// always-on-top windows (picture-in-picture, OSDs). Stops at the desktop, which "Show desktop" raises
+/// above windows that cannot be minimized.
+fn is_topmost_app_window_fullscreen(mon: RECT, own_pid: u32) -> bool {
+    const MAX_WINDOWS: usize = 1024;
+    unsafe {
+        let mut next = GetTopWindow(HWND::default());
+        for _ in 0..MAX_WINDOWS {
+            let Ok(hwnd) = next else {
+                return false;
+            };
+            if hwnd.0.is_null() {
+                return false;
+            }
+            next = GetWindow(hwnd, GW_HWNDNEXT);
+
+            if !IsWindowVisible(hwnd).as_bool() {
+                continue;
+            }
+            if is_desktop_covering(hwnd, mon) {
+                return false;
+            }
+            if IsIconic(hwnd).as_bool()
+                || !is_window_on_monitor(hwnd, mon)
+            {
+                continue;
+            }
+            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0)) != 0 {
+                continue;
+            }
+            let mut rc = RECT::default();
+            if GetWindowRect(hwnd, &mut rc).is_err() || rc.right <= rc.left || rc.bottom <= rc.top {
+                continue;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 || pid == own_pid || is_shell_surface_class(hwnd) {
+                continue;
+            }
+            // Suspended UWP apps and windows on other virtual desktops are "visible" but cloaked.
+            let mut cloaked = 0u32;
+            let _ = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut _ as *mut c_void,
+                size_of::<u32>() as u32,
+            );
+            if cloaked != 0 {
+                continue;
+            }
+            if window_covers_monitor(hwnd, mon) {
+                return true;
+            }
+            if (ex_style & WS_EX_TOPMOST.0) == 0 {
+                return false;
+            }
+        }
+        false
+    }
+}
+
+/// Returns `true` when a fullscreen game/video is what the user sees on `mon`.
+///
+/// If the foreground window is on this monitor it decides; otherwise (the user is working on another
+/// monitor) the topmost app window here does, so a fullscreen video is not covered by the bar just
+/// because it lost focus. Desktop shell surfaces and our own process are ignored.
+pub fn is_fullscreen_on_monitor(mon: RECT, own_pid: u32) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let fg_decides = !fg.0.is_null()
+            && IsWindowVisible(fg).as_bool()
+            && !IsIconic(fg).as_bool()
+            && !is_shell_surface_class(fg)
+            && is_window_on_monitor(fg, mon);
+        if !fg_decides {
+            return is_topmost_app_window_fullscreen(mon, own_pid);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid == 0 || pid == own_pid {
             return false;
         }
 
@@ -429,30 +546,6 @@ pub fn is_foreground_fullscreen_on_monitor(mon: RECT, own_pid: u32) -> bool {
         ) {
             return true;
         }
-
-        // Ordinary maximized desktop windows (Chrome, VS Code, Explorer, Terminal) expand to cover
-        // the full monitor when taskbar auto-hide releases the work area; they must not trigger
-        // fullscreen-game hiding. Real borderless fullscreen / F11 / video clears WS_MAXIMIZE.
-        if IsZoomed(fg).as_bool() {
-            return false;
-        }
-
-        // Use DWM extended frame bounds to exclude Windows 11's invisible 7px shadow frame so
-        // ordinary maximized desktop windows never trigger false fullscreen hiding.
-        let mut rc = RECT::default();
-        let got_dwm = DwmGetWindowAttribute(
-            fg,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            &mut rc as *mut _ as *mut c_void,
-            size_of::<RECT>() as u32,
-        )
-        .is_ok();
-        if !got_dwm && GetWindowRect(fg, &mut rc).is_err() {
-            return false;
-        }
-        rc.left <= mon.left + 1
-            && rc.top <= mon.top + 1
-            && rc.right >= mon.right - 1
-            && rc.bottom >= mon.bottom - 1
+        window_covers_monitor(fg, mon)
     }
 }
