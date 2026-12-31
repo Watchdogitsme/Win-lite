@@ -15,7 +15,7 @@ use rust_taskbar::calendar::{
     FocusTimerState,
 };
 use rust_taskbar::config::{load_tray_prefs, save_tray_prefs, Config, TaskbarPosition, TrayPrefs};
-use rust_taskbar::layout::RectF;
+use rust_taskbar::layout::{in_preview_corridor, RectF, RectI};
 use rust_taskbar::model::{
     audio_device_glyph, battery_summary, bt_device_glyph, effective_media_status,
     filter_wifi_networks_for_tab, friendly_app_name, volume_glyph, wifi_glyph, AppAudioSession,
@@ -1173,24 +1173,21 @@ pub fn is_cursor_in_flyout_or_bridge(
     anchor_x: i32,
     bar_rc: RECT,
     pos: TaskbarPosition,
+    scale: f32,
 ) -> bool {
     let fl = FLYOUT_RECT_L.load(Ordering::Acquire);
     let ft = FLYOUT_RECT_T.load(Ordering::Acquire);
     let fr = FLYOUT_RECT_R.load(Ordering::Acquire);
     let fb = FLYOUT_RECT_B.load(Ordering::Acquire);
-    if fr <= fl || fb <= ft {
-        return false;
-    }
-    if pt.x >= fl && pt.x <= fr && pt.y >= ft && pt.y <= fb {
-        return true;
-    }
-    let bridge_l = fl.min(anchor_x.saturating_sub(32));
-    let bridge_r = fr.max(anchor_x.saturating_add(32));
-    let (bridge_t, bridge_b) = match pos {
-        TaskbarPosition::Bottom => (fb - 2, bar_rc.top + 4),
-        TaskbarPosition::Top => (bar_rc.bottom - 4, ft + 2),
-    };
-    pt.x >= bridge_l && pt.x <= bridge_r && pt.y >= bridge_t && pt.y <= bridge_b
+    in_preview_corridor(
+        pt.x,
+        pt.y,
+        RectI::new(fl, ft, fr, fb),
+        RectI::new(bar_rc.left, bar_rc.top, bar_rc.right, bar_rc.bottom),
+        anchor_x,
+        pos,
+        scale,
+    )
 }
 
 fn window_group_size_dip(win_count: usize) -> (f32, f32) {
@@ -6643,7 +6640,16 @@ fn execute_flyout_action(action: FlyoutAction) {
                 }
             }
             window_tracker::close_window(target_hwnd);
-            invalidate_flyout(hwnd);
+            let group_empty = {
+                let g = flyout_lock().lock();
+                matches!(&g.kind, FlyoutKind::WindowGroup { item_key }
+                    if !g.items.iter().any(|i| &i.key == item_key && !i.windows.is_empty()))
+            };
+            if group_empty {
+                hide_flyout();
+            } else {
+                invalidate_flyout(hwnd);
+            }
             unsafe {
                 let _ = SetTimer(hwnd, TIMER_TASKVIEW_REFRESH, 240, None);
                 let _ = PostMessageW(
