@@ -1,6 +1,7 @@
 use rust_taskbar::config::{
     canonical_app_key, canonical_app_key_with_args, clean_icon_resource, parse_relaunch_command,
 };
+use rust_taskbar::layout::RectI;
 use rust_taskbar::model::{
     format_guid_braced, parse_virtual_desktop_ids, VirtualDesktopInfo, VirtualDesktopSnapshot,
     WindowEntry,
@@ -9,9 +10,14 @@ use std::collections::HashSet;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use windows::core::{GUID, PCSTR, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, S_FALSE, S_OK, WPARAM};
+use windows::Win32::Foundation::{
+    BOOL, CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, S_FALSE, S_OK, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
-use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
+};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
 };
@@ -28,13 +34,15 @@ use windows::Win32::UI::Shell::PropertiesSystem::{
 };
 use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    PostMessageW, RegisterShellHookWindow, SendNotifyMessageW, ShowWindow,
+    EnumChildWindows, EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindow,
+    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    PostMessageW, RegisterShellHookWindow, SendNotifyMessageW, SetWindowPos,
+    ShowWindow,
     EVENT_MAX, EVENT_MIN, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
     EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW,
     EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE,
-    GW_OWNER, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    GW_OWNER, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
     WM_CLOSE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
@@ -781,6 +789,46 @@ pub fn enumerate_all_desktop_windows(
     ctx.entries
 }
 
+/// Returns `true` for a window that is not minimized but does not touch any monitor. Some apps park
+/// their windows far off-screen (e.g. at -32000,-32000) instead of minimizing them, and windows can
+/// be left behind when a monitor is unplugged.
+fn is_off_screen(hwnd: HWND) -> bool {
+    unsafe {
+        !IsIconic(hwnd).as_bool() && MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).is_invalid()
+    }
+}
+
+/// Moves an off-screen window to the center of the monitor the user is on.
+fn bring_on_screen(hwnd: HWND) {
+    unsafe {
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_err() || rc.right <= rc.left || rc.bottom <= rc.top {
+            return;
+        }
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY), &mut mi).as_bool() {
+            return;
+        }
+        let work = mi.rcWork;
+        let to = RectI::new(rc.left, rc.top, rc.right, rc.bottom)
+            .centered_in(RectI::new(work.left, work.top, work.right, work.bottom));
+        let _ = SetWindowPos(
+            hwnd,
+            HWND::default(),
+            to.left,
+            to.top,
+            to.width(),
+            to.height(),
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        );
+    }
+}
+
 pub fn activate_or_toggle_window(
     hwnd_raw: isize,
     toggle_minimize_if_active: bool,
@@ -794,6 +842,7 @@ pub fn activate_or_toggle_window(
         let fg = GetForegroundWindow();
         if toggle_minimize_if_active
             && !IsIconic(hwnd).as_bool()
+            && !is_off_screen(hwnd)
             && (was_active || fg.0 == hwnd.0)
         {
             let _ = ShowWindow(hwnd, SW_MINIMIZE);
@@ -803,6 +852,9 @@ pub fn activate_or_toggle_window(
             let _ = ShowWindow(hwnd, SW_RESTORE);
         } else {
             let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        if is_off_screen(hwnd) {
+            bring_on_screen(hwnd);
         }
         crate::win_util::force_foreground(hwnd);
     }
