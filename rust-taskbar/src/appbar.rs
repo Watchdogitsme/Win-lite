@@ -415,7 +415,8 @@ fn is_desktop_covering(hwnd: HWND, mon: RECT) -> bool {
         && rc.bottom >= mon.bottom
 }
 
-/// Returns `true` when `mon` is the monitor hosting (most of) `hwnd`.
+/// Returns `true` when `mon` is the monitor hosting (most of) `hwnd`, or when `hwnd` spans several
+/// monitors and fills this one.
 fn is_window_on_monitor(hwnd: HWND, mon: RECT) -> bool {
     unsafe {
         let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
@@ -425,7 +426,7 @@ fn is_window_on_monitor(hwnd: HWND, mon: RECT) -> bool {
         };
         !hmon.is_invalid()
             && GetMonitorInfoW(hmon, &mut mi).as_bool()
-            && rect_eq(mi.rcMonitor, mon)
+            && (rect_eq(mi.rcMonitor, mon) || window_covers_monitor(hwnd, mon))
     }
 }
 
@@ -459,7 +460,8 @@ fn window_covers_monitor(hwnd: HWND, mon: RECT) -> bool {
 /// always-on-top windows (picture-in-picture, OSDs). Stops at the desktop, which "Show desktop" raises
 /// above windows that cannot be minimized.
 fn is_topmost_app_window_fullscreen(mon: RECT, own_pid: u32) -> bool {
-    const MAX_WINDOWS: usize = 1024;
+    // Only guards against looping forever if the z-order changes during the walk.
+    const MAX_WINDOWS: usize = 65_536;
     unsafe {
         let mut next = GetTopWindow(HWND::default());
         for _ in 0..MAX_WINDOWS {
