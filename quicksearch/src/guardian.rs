@@ -1,6 +1,6 @@
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
-use win_lite_core::guardian::{resume_pid, snapshot_processes, suspend_new, terminate_pid};
+use win_lite_core::guardian::{resume_pid_fully, snapshot_processes, suspend_new, terminate_pid};
 
 static SUSPENDED_PIDS: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
 
@@ -21,6 +21,11 @@ pub fn is_search_host_exe(exe_lower: &str) -> bool {
 /// it, so a right-click on an app shortcut could wait for it forever.
 pub fn enforce() -> (usize, usize) {
     let procs = snapshot_processes();
+    // An empty list means the snapshot failed. Skip the pass: treating it as "every host exited"
+    // would forget the tracked hosts and suspend them a second time on the next pass.
+    if procs.is_empty() {
+        return (0, 0);
+    }
     let mut parent_map: HashMap<u32, u32> = HashMap::with_capacity(procs.len());
     let mut search_pids: HashSet<u32> = HashSet::new();
 
@@ -57,20 +62,35 @@ pub fn enforce() -> (usize, usize) {
 
 /// Resumes any suspended Windows Search host, and a `StartMenuExperienceHost.exe` that an older
 /// version suspended.
+///
+/// Resumes each process fully, because older versions suspended again on every pass. Holds the
+/// tracking lock until done, so an `enforce` pass that is already running cannot suspend a host
+/// in between and leave it frozen, or marked as suspended while it runs.
 pub fn resume_all() {
-    let procs = snapshot_processes();
-    let mut target_pids: HashSet<u32> = {
-        let mut guard = SUSPENDED_PIDS.lock();
-        guard.take().unwrap_or_default()
-    };
-    for p in procs {
+    let mut guard = SUSPENDED_PIDS.lock();
+    let mut target_pids: HashSet<u32> = guard.take().unwrap_or_default();
+    for p in snapshot_processes() {
         if is_search_host_exe(&p.exe_lower) || p.exe_lower == "startmenuexperiencehost.exe" {
             target_pids.insert(p.pid);
         }
     }
 
     for pid in target_pids {
-        let _ = resume_pid(pid);
+        let _ = resume_pid_fully(pid);
+    }
+    drop(guard);
+}
+
+/// Resumes a `StartMenuExperienceHost.exe` that an older version left suspended.
+///
+/// This version never suspends it, but an older one may have, on every pass, and may have exited
+/// without resuming it (an update, a crash). Run once at startup so the right-click menu on app
+/// shortcuts works without a Windows restart.
+pub fn release_start_menu() {
+    for p in snapshot_processes() {
+        if p.exe_lower == "startmenuexperiencehost.exe" {
+            let _ = resume_pid_fully(p.pid);
+        }
     }
 }
 

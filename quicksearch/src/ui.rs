@@ -595,6 +595,7 @@ pub fn run_gui(
 
         spawn_background_reindex(hwnd, config.clone(), index);
         spawn_start_rect_refresher();
+        std::thread::spawn(guardian::release_start_menu);
 
         if config.persist_settings || config.freeze_windows_search {
             let persist = config.persist_settings;
