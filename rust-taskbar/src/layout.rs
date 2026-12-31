@@ -50,6 +50,26 @@ pub fn compute_docked_rects(
     }
 }
 
+/// Returns `true` when a window should be treated as fullscreen on `mon`.
+///
+/// Maximized desktop windows can also cover the whole monitor (when the work area is not reserved),
+/// but they keep their frame styles. Browsers that enter video/F11 fullscreen from a maximized
+/// window stay `WS_MAXIMIZE`d and only drop the frame, so the maximized flag alone is not enough.
+pub const fn is_fullscreen_window(
+    win: RectI,
+    mon: RectI,
+    is_maximized: bool,
+    has_frame: bool,
+) -> bool {
+    if is_maximized && has_frame {
+        return false;
+    }
+    win.left <= mon.left + 1
+        && win.top <= mon.top + 1
+        && win.right >= mon.right - 1
+        && win.bottom >= mon.bottom - 1
+}
+
 pub use win_lite_core::d2d::RectF;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -416,6 +436,38 @@ mod tests {
             show_media_player: false,
             media_compact: false,
         }
+    }
+
+    // Repro (fullscreen browser video keeps the taskbar on screen):
+    //   1. Maximize a Chromium browser (Brave/Chrome/Edge) and play a YouTube video.
+    //   2. Press `f` / the player's fullscreen button.
+    //   Before: the bar stays over the video, because the window is still WS_MAXIMIZE and was
+    //   taken for an ordinary maximized window. Restoring the browser before step 2 hid the bug.
+    // The rects and styles below are the ones Brave reported in that state.
+    const FS_MON: RectI = RectI::new(1920, -69, 4480, 1371);
+
+    #[test]
+    fn fullscreen_video_from_maximized_browser_is_fullscreen() {
+        // Chromium keeps WS_MAXIMIZE but drops WS_CAPTION/WS_THICKFRAME.
+        assert!(is_fullscreen_window(FS_MON, FS_MON, true, false));
+        assert!(is_fullscreen_window(FS_MON, FS_MON, false, false));
+    }
+
+    #[test]
+    fn maximized_framed_window_is_never_fullscreen() {
+        // Covers the full monitor, plus the resize border, when the work area is not reserved.
+        let zoomed = RectI::new(1911, -78, 4489, 1380);
+        assert!(!is_fullscreen_window(FS_MON, FS_MON, true, true));
+        assert!(!is_fullscreen_window(zoomed, FS_MON, true, true));
+    }
+
+    #[test]
+    fn window_leaving_part_of_monitor_uncovered_is_not_fullscreen() {
+        let above_bar = RectI::new(1920, -69, 4480, 1311);
+        let other_mon = RectI::new(0, 0, 1920, 1080);
+        assert!(!is_fullscreen_window(above_bar, FS_MON, false, false));
+        assert!(!is_fullscreen_window(above_bar, FS_MON, true, false));
+        assert!(!is_fullscreen_window(other_mon, FS_MON, false, false));
     }
 
     #[test]

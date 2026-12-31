@@ -1,6 +1,6 @@
 use crate::appbar::{
     ensure_native_taskbars_hidden, ensure_native_taskbars_restored, enumerate_monitors,
-    hide_native_taskbars, is_foreground_fullscreen_on_monitor,
+    hide_native_taskbars, is_fullscreen_on_monitor,
     AppBarRegistration, MonitorRect, NativeTaskbarGuard,
 };
 use crate::d2d::{Align, D2dRenderer, FontKind};
@@ -933,7 +933,7 @@ fn check_fullscreen_state(hwnd: HWND) {
         ensure_native_taskbars_hidden();
     }
     if auto_hide && mon_rc.right > mon_rc.left && mon_rc.bottom > mon_rc.top {
-        let is_fs = is_foreground_fullscreen_on_monitor(mon_rc, own_pid);
+        let is_fs = is_fullscreen_on_monitor(mon_rc, own_pid);
         if is_fs != was_lowered {
             let (need_deferred_redock, worker_opt) = {
                 let mut g = bar_lock().lock();
@@ -1016,7 +1016,7 @@ fn check_fullscreen_state(hwnd: HWND) {
         let mut updates = Vec::new();
         for (shwnd, smon, swas) in sec_checks {
             if smon.right > smon.left && smon.bottom > smon.top {
-                let is_fs = is_foreground_fullscreen_on_monitor(smon, own_pid);
+                let is_fs = is_fullscreen_on_monitor(smon, own_pid);
                 if is_fs != swas {
                     updates.push((shwnd, is_fs));
                 }
@@ -1092,7 +1092,7 @@ fn dock_bar_to_primary_monitor(hwnd: HWND) {
     let bar_h_px = (height_dip as f32 * scale).round() as i32;
     let expected_rc = expected_bar_rect_for_monitor(mon.rc_monitor, pos, bar_h_px);
 
-    if auto_hide && is_foreground_fullscreen_on_monitor(mon.rc_monitor, own_pid) {
+    if auto_hide && is_fullscreen_on_monitor(mon.rc_monitor, own_pid) {
         {
             let mut g = bar_lock().lock();
             g.scale = scale;
@@ -1337,7 +1337,7 @@ fn sync_secondary_bars() {
 
         let own_pid = bar_lock().lock().own_pid;
         let sec_fs =
-            cfg.auto_hide_on_fullscreen && is_foreground_fullscreen_on_monitor(mon.rc_monitor, own_pid);
+            cfg.auto_hide_on_fullscreen && is_fullscreen_on_monitor(mon.rc_monitor, own_pid);
         unsafe {
             if sec_fs {
                 let _ = ShowWindow(sec_hwnd, SW_HIDE);
@@ -4153,6 +4153,16 @@ unsafe extern "system" fn bar_wnd_proc(
                             if let Some(worker) = worker_opt {
                                 worker.send(SysCmd::SyncRadioOnly);
                             }
+                        }
+                        // Bars on other monitors may still be visible, so keep their clocks ticking.
+                        let (t_str, d_str) = current_clock_strings(use_24h, show_secs);
+                        if t_str != last_t || d_str != last_d {
+                            {
+                                let mut g = bar_lock().lock();
+                                g.last_clock_text = t_str;
+                                g.last_date_text = d_str;
+                            }
+                            invalidate_all_secondary_bars();
                         }
                         return LRESULT(0);
                     }
