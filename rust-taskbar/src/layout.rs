@@ -27,6 +27,15 @@ impl RectI {
         let h = self.bottom - self.top;
         if h > 0 { h } else { 0 }
     }
+
+    /// Moves this rect to the center of `area`, shrinking it only if it does not fit.
+    pub fn centered_in(self, area: RectI) -> RectI {
+        let w = self.width().min(area.width());
+        let h = self.height().min(area.height());
+        let left = area.left + (area.width() - w) / 2;
+        let top = area.top + (area.height() - h) / 2;
+        RectI::new(left, top, left + w, top + h)
+    }
 }
 
 /// Computes `(bar_rect, work_area_rect)` on a monitor so the bar has exact `bar_height` pixels
@@ -477,6 +486,33 @@ mod tests {
         let sd = layout.show_desktop_rect;
         assert_eq!(layout.hit_test(sd.x + 1.0, 10.0), BarHitTarget::ShowDesktop);
         assert_eq!(layout.hit_test(1000.0, 20.0), BarHitTarget::EmptyBar);
+    }
+
+    // Repro (window listed as "Open" that clicking never shows):
+    //   1. Move any window off every monitor while leaving it un-minimized, e.g. in PowerShell call
+    //      user32 SetWindowPos(hwnd, 0, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER). Some apps
+    //      park their own windows there; WSM's Xcode window did, with the rect used below.
+    //   2. Click its taskbar button or its card in Task View.
+    //   Before: it was focused but stayed at -32000,-32000, so nothing appeared.
+    #[test]
+    fn centers_off_screen_window_in_work_area() {
+        let work = RectI::new(0, 0, 1920, 1032);
+        let parked = RectI::new(-32000, -32000, -30250, -31025);
+        assert_eq!(parked.centered_in(work), RectI::new(85, 28, 1835, 1003));
+    }
+
+    #[test]
+    fn centers_on_monitor_with_negative_origin() {
+        let work = RectI::new(-2560, -200, 0, 1240);
+        let win = RectI::new(5000, 5000, 5800, 5600);
+        assert_eq!(win.centered_in(work), RectI::new(-1680, 220, -880, 820));
+    }
+
+    #[test]
+    fn shrinks_off_screen_window_larger_than_work_area() {
+        let work = RectI::new(0, 48, 1280, 720);
+        let huge = RectI::new(-32000, -32000, -28160, -29840);
+        assert_eq!(huge.centered_in(work), work);
     }
 
     #[test]
