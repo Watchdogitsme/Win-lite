@@ -52,6 +52,52 @@ pub fn compute_docked_rects(
 
 pub use win_lite_core::d2d::RectF;
 
+/// Returns `true` while the cursor is on the hover preview or on its way there from the taskbar
+/// button centered at `anchor_x`: the gap between bar and preview, plus the button's own column
+/// inside the bar (buttons are inset, so there is empty bar between a button and the bar edge).
+pub fn in_preview_corridor(
+    x: i32,
+    y: i32,
+    flyout: RectI,
+    bar: RectI,
+    anchor_x: i32,
+    pos: TaskbarPosition,
+    scale: f32,
+) -> bool {
+    const COLUMN_HALF_W_DIP: f32 = 32.0;
+    let half_w = (COLUMN_HALF_W_DIP * scale).round() as i32;
+    if flyout.width() == 0 || flyout.height() == 0 {
+        return false;
+    }
+    if x >= flyout.left && x <= flyout.right && y >= flyout.top && y <= flyout.bottom {
+        return true;
+    }
+    let col_l = anchor_x.saturating_sub(half_w);
+    let col_r = anchor_x.saturating_add(half_w);
+    if x >= col_l && x <= col_r && y >= bar.top && y <= bar.bottom {
+        return true;
+    }
+    let (gap_t, gap_b) = match pos {
+        TaskbarPosition::Bottom => (flyout.bottom - 2, bar.top + 4),
+        TaskbarPosition::Top => (bar.bottom - 4, flyout.top + 2),
+    };
+    x >= flyout.left.min(col_l) && x <= flyout.right.max(col_r) && y >= gap_t && y <= gap_b
+}
+
+/// Decides whether an open hover preview stays up. `hover` is the bar element under the cursor
+/// (`None` once the cursor left the bar) and `anchor_idx` the app button the preview belongs to.
+pub fn keep_hover_preview(
+    hover: Option<BarHitTarget>,
+    anchor_idx: Option<usize>,
+    in_corridor: bool,
+) -> bool {
+    match hover {
+        Some(BarHitTarget::AppItem(idx)) => anchor_idx == Some(idx),
+        Some(BarHitTarget::EmptyBar) | None => in_corridor,
+        Some(_) => false,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BarHitTarget {
     Start,
@@ -589,5 +635,71 @@ mod tests {
         assert_eq!(lcr.w, 40.0);
         assert!(lcr.x >= l_compact.app_rects.last().map(|r| r.x + r.w).unwrap());
         assert!(lcr.x + lcr.w <= l_compact.chevron_rect.unwrap().x);
+    }
+
+    // Repro (hover preview cannot be reached with the mouse):
+    //   1. Open one window of any app and hover its taskbar button until the preview shows.
+    //   2. Move the cursor slowly, straight up, to click the preview or its close button.
+    //   Before: the preview closed 3-4px below the bar's top edge, on the empty strip above the
+    //   button. Clicking the button first hid the bug for apps with several windows, because that
+    //   pins the preview; with a single window the click activates/minimizes it instead.
+    const HP_BAR: RectI = RectI::new(0, 1032, 1920, 1080);
+    const HP_FLYOUT: RectI = RectI::new(848, 844, 1072, 1024);
+    const HP_ANCHOR: i32 = 960;
+
+    #[test]
+    fn preview_survives_every_pixel_from_button_to_preview() {
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0, 3.0] {
+            let px = |dip: f32| (dip * scale).round() as i32;
+            let bar = RectI::new(0, 2000 - px(48.0), 3840, 2000);
+            let layout = BarLayout::compute(3840.0, px(48.0) as f32, scale, 1, default_opts());
+            let btn = layout.app_rects[0];
+            let anchor = (btn.x + btn.w * 0.5).round() as i32;
+            let bottom = bar.top - px(8.0);
+            let flyout =
+                RectI::new(anchor - px(112.0), bottom - px(180.0), anchor + px(112.0), bottom);
+            // Leave from the middle and from both edges of the button.
+            for x in [btn.x as i32 + 1, anchor, (btn.x + btn.w) as i32 - 1] {
+                let mut crossed_empty_bar = false;
+                for y in (flyout.top..=(btn.y + btn.h * 0.5) as i32 + bar.top).rev() {
+                    let hover = (y >= bar.top)
+                        .then(|| layout.hit_test(x as f32, (y - bar.top) as f32));
+                    crossed_empty_bar |= hover == Some(BarHitTarget::EmptyBar);
+                    let pos = TaskbarPosition::Bottom;
+                    let corridor = in_preview_corridor(x, y, flyout, bar, anchor, pos, scale);
+                    assert!(
+                        keep_hover_preview(hover, Some(0), corridor),
+                        "closed at x={x} y={y} scale={scale}"
+                    );
+                }
+                assert!(crossed_empty_bar, "test must cross the inset above the button");
+            }
+        }
+    }
+
+    #[test]
+    fn preview_corridor_works_for_top_bar() {
+        let pos = TaskbarPosition::Top;
+        let bar = RectI::new(0, 0, 1920, 48);
+        let flyout = RectI::new(848, 56, 1072, 236);
+        for y in 24..=236 {
+            assert!(in_preview_corridor(HP_ANCHOR, y, flyout, bar, HP_ANCHOR, pos, 1.0));
+        }
+        assert!(!in_preview_corridor(HP_ANCHOR, 300, flyout, bar, HP_ANCHOR, pos, 1.0));
+    }
+
+    #[test]
+    fn preview_closes_when_cursor_goes_elsewhere() {
+        let pos = TaskbarPosition::Bottom;
+        // Empty bar far from the button, and the desktop beside the preview.
+        assert!(!in_preview_corridor(1300, 1056, HP_FLYOUT, HP_BAR, HP_ANCHOR, pos, 1.0));
+        assert!(!in_preview_corridor(700, 900, HP_FLYOUT, HP_BAR, HP_ANCHOR, pos, 1.0));
+        assert!(!in_preview_corridor(960, 1028, RectI::default(), HP_BAR, HP_ANCHOR, pos, 1.0));
+        // Other buttons win even inside the corridor.
+        assert!(!keep_hover_preview(Some(BarHitTarget::AppItem(1)), Some(0), true));
+        assert!(!keep_hover_preview(Some(BarHitTarget::Start), Some(0), true));
+        assert!(!keep_hover_preview(Some(BarHitTarget::EmptyBar), Some(0), false));
+        assert!(!keep_hover_preview(None, Some(0), false));
+        assert!(!keep_hover_preview(Some(BarHitTarget::AppItem(0)), None, true));
     }
 }

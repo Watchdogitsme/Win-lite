@@ -41,8 +41,8 @@ use rust_taskbar::config::{
     windows_user_pinned_dir, AppAlignment, Config, PinnedApp, TaskbarPosition, TrayMode, TrayPrefs,
 };
 use rust_taskbar::layout::{
-    compute_docked_rects, compute_drag_visual_offsets, compute_pin_drop_index, BarHitTarget,
-    BarLayout, LayoutOptions, RectF, RectI,
+    compute_docked_rects, compute_drag_visual_offsets, compute_pin_drop_index, keep_hover_preview,
+    BarHitTarget, BarLayout, LayoutOptions, RectF, RectI,
 };
 use rust_taskbar::model::{
     effective_media_status, format_clock_time, format_media_tooltip, format_short_date,
@@ -4351,24 +4351,15 @@ unsafe extern "system" fn bar_wnd_proc(
                             anchor_x,
                             g.bar_rect,
                             g.cfg.position,
+                            g.scale,
                         );
                         let in_bar = pt.x >= g.bar_rect.left
                             && pt.x <= g.bar_rect.right
                             && pt.y >= g.bar_rect.top
                             && pt.y <= g.bar_rect.bottom;
-                        let on_same_btn = if in_bar {
-                            match g.hover {
-                                Some(BarHitTarget::AppItem(idx)) => g
-                                    .items
-                                    .get(idx)
-                                    .map(|it| &it.key == anchor_key)
-                                    .unwrap_or(false),
-                                _ => false,
-                            }
-                        } else {
-                            false
-                        };
-                        if in_fly_or_bridge || on_same_btn {
+                        let anchor_idx = g.items.iter().position(|it| &it.key == anchor_key);
+                        let hover = if in_bar { g.hover } else { None };
+                        if keep_hover_preview(hover, anchor_idx, in_fly_or_bridge) {
                             g.preview_leave_since = None;
                             (true, false)
                         } else {
@@ -4387,6 +4378,10 @@ unsafe extern "system" fn bar_wnd_proc(
                     if should_hide {
                         let _ = KillTimer(hwnd, TIMER_PREVIEW_LEAVE);
                         hide_flyout();
+                        let hover = bar_lock().lock().hover;
+                        if let Some(hit) = hover {
+                            schedule_tooltip_for_hover(hwnd, hit);
+                        }
                     }
                 }
                 TIMER_GUARDIAN => {
@@ -4543,56 +4538,38 @@ unsafe extern "system" fn bar_wnd_proc(
                 }
             } else if hover_changed {
                 if is_hover_preview_visible() {
+                    // Moving to another running app switches the preview right away. Anything else
+                    // (including the empty strip between a button and the bar edge) is left to
+                    // TIMER_PREVIEW_LEAVE, so the cursor can travel from the button to the preview.
                     let switch_info = {
                         let mut g = bar_lock().lock();
-                        match new_hit {
-                            BarHitTarget::AppItem(idx) => {
-                                if let (Some(item), Some(r)) =
-                                    (g.items.get(idx), g.layout.app_rects.get(idx))
-                                {
-                                    if !item.windows.is_empty() {
-                                        let key = item.key.clone();
-                                        let ax = g.bar_rect.left + (r.x + r.w * 0.5).round() as i32;
-                                        g.hover_preview_anchor = Some((key.clone(), ax));
-                                        g.preview_leave_since = None;
-                                        Some(Some((
-                                            key,
-                                            g.bar_rect,
-                                            ax,
-                                            g.cfg.position,
-                                            g.scale,
-                                            g.cfg.clone(),
-                                            g.palette,
-                                            g.items.clone(),
-                                        )))
-                                    } else {
-                                        g.hover_preview_anchor = None;
-                                        g.preview_leave_since = None;
-                                        Some(None)
-                                    }
-                                } else {
-                                    g.hover_preview_anchor = None;
-                                    g.preview_leave_since = None;
-                                    Some(None)
-                                }
-                            }
-                            _ => {
-                                g.hover_preview_anchor = None;
-                                g.preview_leave_since = None;
-                                Some(None)
-                            }
-                        }
+                        let target = match new_hit {
+                            BarHitTarget::AppItem(idx) => g
+                                .items
+                                .get(idx)
+                                .filter(|item| !item.windows.is_empty())
+                                .map(|item| item.key.clone())
+                                .zip(g.layout.app_rects.get(idx).copied()),
+                            _ => None,
+                        };
+                        target.map(|(key, r)| {
+                            let ax = g.bar_rect.left + (r.x + r.w * 0.5).round() as i32;
+                            g.hover_preview_anchor = Some((key.clone(), ax));
+                            g.preview_leave_since = None;
+                            (
+                                key,
+                                g.bar_rect,
+                                ax,
+                                g.cfg.position,
+                                g.scale,
+                                g.cfg.clone(),
+                                g.palette,
+                                g.items.clone(),
+                            )
+                        })
                     };
-                    match switch_info {
-                        Some(Some((key, bar_rc, ax, pos, scale, cfg, pal, items))) => {
-                            show_hover_preview(key, bar_rc, ax, pos, scale, cfg, pal, items);
-                        }
-                        Some(None) => {
-                            let _ = KillTimer(hwnd, TIMER_PREVIEW_LEAVE);
-                            hide_flyout();
-                            schedule_tooltip_for_hover(hwnd, new_hit);
-                        }
-                        None => {}
+                    if let Some((key, bar_rc, ax, pos, scale, cfg, pal, items)) = switch_info {
+                        show_hover_preview(key, bar_rc, ax, pos, scale, cfg, pal, items);
                     }
                 } else {
                     schedule_tooltip_for_hover(hwnd, new_hit);
