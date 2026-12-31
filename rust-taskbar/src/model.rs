@@ -398,14 +398,16 @@ pub enum WindowCommand {
 }
 
 impl WindowCommand {
-    /// `WM_SYSCOMMAND` id to post when the direct call failed with `last_error`, if that would help.
+    /// `WM_SYSCOMMAND` id to post when the direct call had no effect because of `last_error`, if that
+    /// would help. `took_effect` matters because some apps leave `ERROR_ACCESS_DENIED` behind although
+    /// the call worked, and a second restore would un-maximize the window.
     ///
     /// Windows does not let a normal process call `ShowWindow` on, or send `WM_CLOSE` to, a window of
     /// an app running as administrator (`ERROR_ACCESS_DENIED`). It does let `WM_SYSCOMMAND` through,
     /// which is what the window's own title bar menu uses.
-    pub fn syscommand_fallback(self, last_error: u32) -> Option<usize> {
+    pub fn syscommand_fallback(self, took_effect: bool, last_error: u32) -> Option<usize> {
         const ERROR_ACCESS_DENIED: u32 = 5;
-        if last_error != ERROR_ACCESS_DENIED {
+        if took_effect || last_error != ERROR_ACCESS_DENIED {
             return None;
         }
         Some(match self {
@@ -1884,18 +1886,27 @@ mod tests {
     //   Before: it stayed minimized, because ShowWindow fails with ERROR_ACCESS_DENIED (5).
     #[test]
     fn admin_windows_fall_back_to_syscommand() {
-        assert_eq!(WindowCommand::Restore.syscommand_fallback(5), Some(0xF120));
-        assert_eq!(WindowCommand::Minimize.syscommand_fallback(5), Some(0xF020));
-        assert_eq!(WindowCommand::Close.syscommand_fallback(5), Some(0xF060));
+        assert_eq!(WindowCommand::Restore.syscommand_fallback(false, 5), Some(0xF120));
+        assert_eq!(WindowCommand::Minimize.syscommand_fallback(false, 5), Some(0xF020));
+        assert_eq!(WindowCommand::Close.syscommand_fallback(false, 5), Some(0xF060));
     }
 
     #[test]
     fn normal_windows_do_not_get_a_second_command() {
         // 0: the direct call worked. 1400: the window is already gone.
         for err in [0, 1400] {
-            assert_eq!(WindowCommand::Restore.syscommand_fallback(err), None);
-            assert_eq!(WindowCommand::Minimize.syscommand_fallback(err), None);
-            assert_eq!(WindowCommand::Close.syscommand_fallback(err), None);
+            assert_eq!(WindowCommand::Restore.syscommand_fallback(false, err), None);
+            assert_eq!(WindowCommand::Minimize.syscommand_fallback(false, err), None);
+            assert_eq!(WindowCommand::Close.syscommand_fallback(false, err), None);
+        }
+    }
+
+    // To reproduce: maximize a Chromium browser, minimize it, then click its taskbar button. It came back
+    // as a normal window: the restore had worked, but left error 5 behind, so it was sent twice.
+    #[test]
+    fn a_command_that_worked_is_not_repeated() {
+        for cmd in [WindowCommand::Restore, WindowCommand::Minimize, WindowCommand::Close] {
+            assert_eq!(cmd.syscommand_fallback(true, 5), None);
         }
     }
 

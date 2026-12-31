@@ -817,20 +817,23 @@ pub fn send_window_command(hwnd: HWND, cmd: WindowCommand) {
     use windows::Win32::Foundation::{GetLastError, SetLastError, WIN32_ERROR};
     use windows::Win32::UI::WindowsAndMessaging::WM_SYSCOMMAND;
     unsafe {
-        // ShowWindow returns the previous visibility, so only the last error tells whether it failed.
+        // ShowWindow returns the previous visibility, not whether it worked, so check the window too.
         SetLastError(WIN32_ERROR(0));
-        match cmd {
+        let (last_error, took_effect) = match cmd {
             WindowCommand::Restore => {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
+                (GetLastError().0, !IsIconic(hwnd).as_bool())
             }
             WindowCommand::Minimize => {
                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                (GetLastError().0, IsIconic(hwnd).as_bool())
             }
             WindowCommand::Close => {
-                let _ = SendNotifyMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                let sent = SendNotifyMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok();
+                (GetLastError().0, sent)
             }
-        }
-        if let Some(sc) = cmd.syscommand_fallback(GetLastError().0) {
+        };
+        if let Some(sc) = cmd.syscommand_fallback(took_effect, last_error) {
             let _ = PostMessageW(hwnd, WM_SYSCOMMAND, WPARAM(sc), LPARAM(0));
         }
     }
