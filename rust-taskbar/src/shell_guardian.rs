@@ -1,10 +1,10 @@
 use parking_lot::Mutex;
 use std::collections::HashSet;
-use win_lite_core::guardian::{resume_pid, snapshot_processes, suspend_and_trim_pid};
+use win_lite_core::guardian::{resume_pid, snapshot_processes, suspend_new};
 
 static SUSPENDED_PIDS: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
 
-fn find_pids(targets: &[&str]) -> Vec<u32> {
+fn find_pids(targets: &[&str]) -> HashSet<u32> {
     snapshot_processes()
         .into_iter()
         .filter(|p| targets.iter().any(|t| p.exe_lower == *t))
@@ -34,14 +34,7 @@ pub fn enforce(freeze_widgets: bool, freeze_shell_experience: bool) -> usize {
 
     let mut tracked_guard = SUSPENDED_PIDS.lock();
     let tracked = tracked_guard.get_or_insert_with(HashSet::new);
-    let mut count = 0usize;
-    for pid in pids {
-        if suspend_and_trim_pid(pid) {
-            tracked.insert(pid);
-            count += 1;
-        }
-    }
-    count
+    suspend_new(tracked, &pids)
 }
 
 /// Resumes any suspended shell host processes cleanly on exit or restore-native.

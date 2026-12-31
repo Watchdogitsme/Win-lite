@@ -1,6 +1,6 @@
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
-use win_lite_core::guardian::{resume_pid, snapshot_processes, suspend_and_trim_pid, terminate_pid};
+use win_lite_core::guardian::{resume_pid, snapshot_processes, suspend_new, terminate_pid};
 
 static SUSPENDED_PIDS: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
 
@@ -13,38 +13,32 @@ pub fn is_search_host_exe(exe_lower: &str) -> bool {
     SEARCH_HOST_EXES.contains(&exe_lower)
 }
 
-/// Suspends Windows Search (`SearchHost.exe` / `SearchApp.exe` / `SearchUI.exe`) and optionally
-/// `StartMenuExperienceHost.exe`, terminates their `msedgewebview2.exe` child tree, and trims
-/// their working sets to reclaim RAM without triggering Windows' automatic process respawn.
-pub fn enforce(freeze_start_menu: bool) -> (usize, usize) {
+/// Suspends Windows Search (`SearchHost.exe` / `SearchApp.exe` / `SearchUI.exe`), terminates its
+/// `msedgewebview2.exe` child tree, and trims its working set to reclaim RAM without triggering
+/// Windows' automatic process respawn.
+///
+/// Leaves `StartMenuExperienceHost.exe` running: Explorer's "Pin to Start" menu code refers to
+/// it, so a right-click on an app shortcut could wait for it forever.
+pub fn enforce() -> (usize, usize) {
     let procs = snapshot_processes();
     let mut parent_map: HashMap<u32, u32> = HashMap::with_capacity(procs.len());
     let mut search_pids: HashSet<u32> = HashSet::new();
-    let mut start_pids: HashSet<u32> = HashSet::new();
 
     for p in &procs {
         parent_map.insert(p.pid, p.parent_pid);
         if is_search_host_exe(&p.exe_lower) {
             search_pids.insert(p.pid);
-        } else if freeze_start_menu && p.exe_lower == "startmenuexperiencehost.exe" {
-            start_pids.insert(p.pid);
         }
     }
 
-    let mut suspended_count = 0usize;
     let mut killed_webview_count = 0usize;
 
     let mut tracked_guard = SUSPENDED_PIDS.lock();
     let tracked = tracked_guard.get_or_insert_with(HashSet::new);
 
-    // 1. Freeze search host & StartMenuExperienceHost.exe BEFORE terminating WebView2 children
-    //    so they cannot immediately respawn child renderers.
-    for pid in search_pids.iter().chain(start_pids.iter()).copied() {
-        if suspend_and_trim_pid(pid) {
-            tracked.insert(pid);
-            suspended_count += 1;
-        }
-    }
+    // 1. Freeze the search host BEFORE terminating WebView2 children so it cannot immediately
+    //    respawn child renderers.
+    let suspended_count = suspend_new(tracked, &search_pids);
 
     // 2. Kill every msedgewebview2.exe whose ancestor chain includes a Windows Search host.
     if !search_pids.is_empty() {
@@ -61,7 +55,8 @@ pub fn enforce(freeze_start_menu: bool) -> (usize, usize) {
     (suspended_count, killed_webview_count)
 }
 
-/// Resumes any suspended Windows Search host or `StartMenuExperienceHost.exe` processes cleanly.
+/// Resumes any suspended Windows Search host, and a `StartMenuExperienceHost.exe` that an older
+/// version suspended.
 pub fn resume_all() {
     let procs = snapshot_processes();
     let mut target_pids: HashSet<u32> = {

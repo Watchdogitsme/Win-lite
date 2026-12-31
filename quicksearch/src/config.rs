@@ -170,7 +170,7 @@ impl Config {
                           # Hotkey examples: \"Alt+Space\", \"Ctrl+Space\", \"Win+Space\", \"Ctrl+Alt+Space\"\n\
                           # intercept_win_key: solo Windows key opens Rust Start Menu\n\
                           # intercept_win_s / intercept_win_e: route Win+S to QuickSearch and Win+E to Rust Explorer\n\
-                          # freeze_windows_search: suspends SearchHost & StartMenuExperienceHost and kills their msedgewebview2 children\n\
+                          # freeze_windows_search: suspends SearchHost and kills its msedgewebview2 children\n\
                           # show_tray_icon: optional system tray icon (false by default; options remain in footer menu)\n\
                           # persist_settings: automatically keeps taskbar search & folder handler settings intact after restarts/updates\n\
                           # use_usn_journal: opt-in NTFS MFT USN enumeration when elevated (falls back gracefully when non-admin)\n\n";
