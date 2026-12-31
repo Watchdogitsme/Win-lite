@@ -3,7 +3,7 @@ use rust_taskbar::config::{
 };
 use rust_taskbar::model::{
     format_guid_braced, parse_virtual_desktop_ids, VirtualDesktopInfo, VirtualDesktopSnapshot,
-    WindowEntry,
+    WindowCommand, WindowEntry,
 };
 use std::collections::HashSet;
 use std::mem::size_of;
@@ -796,11 +796,11 @@ pub fn activate_or_toggle_window(
             && !IsIconic(hwnd).as_bool()
             && (was_active || fg.0 == hwnd.0)
         {
-            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            send_window_command(hwnd, WindowCommand::Minimize);
             return;
         }
         if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            send_window_command(hwnd, WindowCommand::Restore);
         } else {
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
@@ -809,9 +809,33 @@ pub fn activate_or_toggle_window(
 }
 
 pub fn close_window(hwnd_raw: isize) {
-    let hwnd = HWND(hwnd_raw as *mut _);
+    send_window_command(HWND(hwnd_raw as *mut _), WindowCommand::Close);
+}
+
+/// Restores, minimizes or closes another app's window, including apps running as administrator.
+pub fn send_window_command(hwnd: HWND, cmd: WindowCommand) {
+    use windows::Win32::Foundation::{GetLastError, SetLastError, WIN32_ERROR};
+    use windows::Win32::UI::WindowsAndMessaging::WM_SYSCOMMAND;
     unsafe {
-        let _ = SendNotifyMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+        // ShowWindow returns the previous visibility, not whether it worked, so check the window too.
+        SetLastError(WIN32_ERROR(0));
+        let (last_error, took_effect) = match cmd {
+            WindowCommand::Restore => {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                (GetLastError().0, !IsIconic(hwnd).as_bool())
+            }
+            WindowCommand::Minimize => {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                (GetLastError().0, IsIconic(hwnd).as_bool())
+            }
+            WindowCommand::Close => {
+                let sent = SendNotifyMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok();
+                (GetLastError().0, sent)
+            }
+        };
+        if let Some(sc) = cmd.syscommand_fallback(took_effect, last_error) {
+            let _ = PostMessageW(hwnd, WM_SYSCOMMAND, WPARAM(sc), LPARAM(0));
+        }
     }
 }
 
@@ -832,7 +856,7 @@ pub fn toggle_show_desktop(windows: &[WindowEntry], show_desktop_active: &mut bo
             let hwnd = HWND(w.hwnd as *mut _);
             unsafe {
                 if !IsIconic(hwnd).as_bool() {
-                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                    send_window_command(hwnd, WindowCommand::Minimize);
                 }
             }
         }
@@ -842,7 +866,7 @@ pub fn toggle_show_desktop(windows: &[WindowEntry], show_desktop_active: &mut bo
             let hwnd = HWND(w.hwnd as *mut _);
             unsafe {
                 if IsIconic(hwnd).as_bool() {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    send_window_command(hwnd, WindowCommand::Restore);
                 }
             }
         }

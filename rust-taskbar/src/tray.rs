@@ -467,7 +467,11 @@ impl TrayManager {
 
         for raw in ctx.hwnds {
             unsafe {
-                let _ = PostMessageW(HWND(raw as *mut c_void), WM_CLOSE, WPARAM(0), LPARAM(0));
+                let hwnd = HWND(raw as *mut c_void);
+                if PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)).is_err() {
+                    // Denied for apps running as administrator; this has a fallback for them.
+                    crate::window_tracker::close_window(raw);
+                }
             }
         }
     }
