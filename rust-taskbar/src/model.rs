@@ -389,6 +389,33 @@ impl Default for KeyboardLayoutInfo {
     }
 }
 
+/// What the taskbar asks another app's window to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowCommand {
+    Restore,
+    Minimize,
+    Close,
+}
+
+impl WindowCommand {
+    /// `WM_SYSCOMMAND` id to post when the direct call failed with `last_error`, if that would help.
+    ///
+    /// Windows does not let a normal process call `ShowWindow` on, or send `WM_CLOSE` to, a window of
+    /// an app running as administrator (`ERROR_ACCESS_DENIED`). It does let `WM_SYSCOMMAND` through,
+    /// which is what the window's own title bar menu uses.
+    pub fn syscommand_fallback(self, last_error: u32) -> Option<usize> {
+        const ERROR_ACCESS_DENIED: u32 = 5;
+        if last_error != ERROR_ACCESS_DENIED {
+            return None;
+        }
+        Some(match self {
+            WindowCommand::Restore => 0xF120,  // SC_RESTORE
+            WindowCommand::Minimize => 0xF020, // SC_MINIMIZE
+            WindowCommand::Close => 0xF060,    // SC_CLOSE
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerMode {
     PowerSaver,
@@ -1849,6 +1876,27 @@ mod tests {
             .map(|n| n.ssid)
             .collect();
         assert_eq!(saved_blocked, vec!["Home", "Work", "OldCafe"]);
+    }
+
+    // Repro (windows of apps running as administrator ignore the taskbar):
+    //   1. Run Win-Lite normally and open a terminal with "Run as administrator".
+    //   2. Minimize it, then click its taskbar button.
+    //   Before: it stayed minimized, because ShowWindow fails with ERROR_ACCESS_DENIED (5).
+    #[test]
+    fn admin_windows_fall_back_to_syscommand() {
+        assert_eq!(WindowCommand::Restore.syscommand_fallback(5), Some(0xF120));
+        assert_eq!(WindowCommand::Minimize.syscommand_fallback(5), Some(0xF020));
+        assert_eq!(WindowCommand::Close.syscommand_fallback(5), Some(0xF060));
+    }
+
+    #[test]
+    fn normal_windows_do_not_get_a_second_command() {
+        // 0: the direct call worked. 1400: the window is already gone.
+        for err in [0, 1400] {
+            assert_eq!(WindowCommand::Restore.syscommand_fallback(err), None);
+            assert_eq!(WindowCommand::Minimize.syscommand_fallback(err), None);
+            assert_eq!(WindowCommand::Close.syscommand_fallback(err), None);
+        }
     }
 
     #[test]

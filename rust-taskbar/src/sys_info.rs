@@ -4,7 +4,7 @@ use rust_taskbar::model::{
     bt_category_from_cod, parse_bt_mac_from_instance_id, signal_bars_to_pct, AppAudioSession,
     AudioDeviceInfo, AudioStatus, BatteryStatus, BluetoothDeviceCategory, BluetoothDeviceEntry,
     DisplayTopology, KeyboardLayoutInfo, PowerMode, SystemStatusSnapshot, WifiNetworkEntry,
-    WifiStatus,
+    WifiStatus, WindowCommand,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -74,7 +74,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    PostMessageW, ShowWindow, SW_RESTORE, SW_SHOW, WM_INPUTLANGCHANGEREQUEST,
+    PostMessageW, ShowWindow, SW_SHOW, WM_INPUTLANGCHANGEREQUEST,
 };
 
 const GUID_POWER_SAVER: GUID = GUID::from_u128(0xa1841308_3541_4fab_bc81_f71556f20b4a);
@@ -2172,7 +2172,7 @@ pub fn activate_tray_app(pid: Option<u32>, exe_path: &str) {
             let h = HWND(st.found as *mut _);
             unsafe {
                 if IsIconic(h).as_bool() {
-                    let _ = ShowWindow(h, SW_RESTORE);
+                    crate::window_tracker::send_window_command(h, WindowCommand::Restore);
                 } else {
                     let _ = ShowWindow(h, SW_SHOW);
                 }
