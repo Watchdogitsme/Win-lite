@@ -595,6 +595,7 @@ pub fn run_gui(
 
         spawn_background_reindex(hwnd, config.clone(), index);
         spawn_start_rect_refresher();
+        std::thread::spawn(guardian::release_start_menu);
 
         if config.persist_settings || config.freeze_windows_search {
             let persist = config.persist_settings;
@@ -1637,7 +1638,6 @@ fn resolve_all_apps_rows(state: &AppState) -> (Vec<AllAppsRow>, usize) {
 
 fn trigger_persist_and_guardian(
     freeze_search: bool,
-    freeze_start: bool,
     persist: bool,
     custom_exp: Option<String>,
 ) {
@@ -1646,7 +1646,7 @@ fn trigger_persist_and_guardian(
             ensure_persistent_settings(true, custom_exp.as_deref());
         }
         if freeze_search {
-            let _ = guardian::enforce(freeze_start);
+            let _ = guardian::enforce();
         }
     });
 }
@@ -1731,22 +1731,21 @@ unsafe extern "system" fn wnd_proc(
                 let _ = KillTimer(hwnd, TIMER_INIT_GUARD);
             }
             if tid == TIMER_INIT_GUARD || tid == TIMER_GUARDIAN {
-                let (freeze_search, freeze_start, persist, custom_exp) = {
+                let (freeze_search, persist, custom_exp) = {
                     let guard = APP_STATE.lock();
                     guard
                         .as_ref()
                         .map(|s| {
                             (
                                 s.config.freeze_windows_search,
-                                s.config.intercept_win_key,
                                 s.config.persist_settings,
                                 s.config.resolved_file_explorer(),
                             )
                         })
-                        .unwrap_or((false, false, false, None))
+                        .unwrap_or((false, false, None))
                 };
                 if freeze_search || persist {
-                    trigger_persist_and_guardian(freeze_search, freeze_start, persist, custom_exp);
+                    trigger_persist_and_guardian(freeze_search, persist, custom_exp);
                 }
             }
             LRESULT(0)
@@ -3059,18 +3058,14 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
                 MENU_FREEZE_TOGGLE => {
-                    let (new_val, freeze_start, cfg_copy) = {
+                    let (new_val, cfg_copy) = {
                         let mut guard = APP_STATE.lock();
                         if let Some(state) = guard.as_mut() {
                             state.config.freeze_windows_search =
                                 !state.config.freeze_windows_search;
-                            (
-                                state.config.freeze_windows_search,
-                                state.config.intercept_win_key,
-                                Some(state.config.clone()),
-                            )
+                            (state.config.freeze_windows_search, Some(state.config.clone()))
                         } else {
-                            (false, false, None)
+                            (false, None)
                         }
                     };
                     if let Some(c) = cfg_copy {
@@ -3078,8 +3073,8 @@ unsafe extern "system" fn wnd_proc(
                     }
                     if new_val {
                         let _ = SetTimer(hwnd, TIMER_GUARDIAN, 15_000, None);
-                        std::thread::spawn(move || {
-                            let _ = guardian::enforce(freeze_start);
+                        std::thread::spawn(|| {
+                            let _ = guardian::enforce();
                         });
                     } else {
                         std::thread::spawn(|| {

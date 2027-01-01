@@ -1,10 +1,10 @@
 use parking_lot::Mutex;
 use std::collections::HashSet;
-use win_lite_core::guardian::{resume_pid, snapshot_processes, suspend_and_trim_pid};
+use win_lite_core::guardian::{resume_pid_fully, snapshot_processes, suspend_new};
 
 static SUSPENDED_PIDS: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
 
-fn find_pids(targets: &[&str]) -> Vec<u32> {
+fn find_pids(targets: &[&str]) -> HashSet<u32> {
     snapshot_processes()
         .into_iter()
         .filter(|p| targets.iter().any(|t| p.exe_lower == *t))
@@ -34,29 +34,22 @@ pub fn enforce(freeze_widgets: bool, freeze_shell_experience: bool) -> usize {
 
     let mut tracked_guard = SUSPENDED_PIDS.lock();
     let tracked = tracked_guard.get_or_insert_with(HashSet::new);
-    let mut count = 0usize;
-    for pid in pids {
-        if suspend_and_trim_pid(pid) {
-            tracked.insert(pid);
-            count += 1;
-        }
-    }
-    count
+    suspend_new(tracked, &pids)
 }
 
 /// Resumes any suspended shell host processes cleanly on exit or restore-native.
+///
+/// Resumes each process fully, because older versions suspended again on every pass. Holds the
+/// tracking lock until done, so an `enforce` pass that is already running cannot suspend a host
+/// in between.
 pub fn resume_all() {
-    let mut target_pids: HashSet<u32> = {
-        let mut guard = SUSPENDED_PIDS.lock();
-        guard.take().unwrap_or_default()
-    };
+    let mut guard = SUSPENDED_PIDS.lock();
+    let mut target_pids: HashSet<u32> = guard.take().unwrap_or_default();
     for pid in find_pids(&["widgets.exe", "widgetservice.exe", "shellexperiencehost.exe"]) {
         target_pids.insert(pid);
     }
-    if target_pids.is_empty() {
-        return;
-    }
     for pid in target_pids {
-        let _ = resume_pid(pid);
+        let _ = resume_pid_fully(pid);
     }
+    drop(guard);
 }
